@@ -16,11 +16,8 @@ in the browser; the Ledger signs, and the caller checks that signature before us
 
 ## pqb-ledger
 
-From [app-qsb](https://github.com/starknet-innovation/app-qsb) `clients/js/src` at `ae20b41`
-(Apache-2.0; see `LICENSE`): the PQB Ledger app's client. Adaptations:
-
-- `app.ts`: the transport takes and returns `Uint8Array` instead of Node's `Buffer`, and the
-  BIP-322 signature is base64-encoded with `btoa`, so it runs in a browser.
-- `pqb.ts`: `RECORD_LEN` is 251, the length the app sends for a vault record (`docs/apdu.md`
-  GET_STATE, `app/src/handlers/vault.rs`). Upstream's 256 makes `getRecords()` fail against the
-  real app; found by this repository's Speculos test.
+From [app-qsb](https://github.com/starknet-innovation/app-qsb) `clients/js/src` at `8c4fbf6`
+(Apache-2.0; see `LICENSE`): the PQB Ledger app's client. Adapted in `app.ts` only: the transport
+takes and returns `Uint8Array` instead of Node's `Buffer`, and the BIP-322 signature is
+base64-encoded with `btoa`, so it runs in a browser. (The 251-byte record length this repository
+used to patch in `pqb.ts` is fixed upstream: app-qsb#3, merged in `8c4fbf6`.)

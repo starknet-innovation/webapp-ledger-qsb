@@ -432,7 +432,7 @@ function StepScreen(props: {
         <>
           <h1>Your deposit is on its way</h1>
           <p className="amount">{btc(amount)}</p>
-          <p>Waiting for the Bitcoin network to confirm it, usually within an hour. You can close this page.</p>
+          <p>Waiting for the Bitcoin network to confirm it. Only one mining pool, MARA, takes vault transactions, so this usually takes a few hours and can take longer. You can close this page.</p>
           {vault.txid && <TxLink txid={vault.txid} />}
           {feedback}
           <p className="small">This page updates by itself.</p>
@@ -542,7 +542,7 @@ function StepScreen(props: {
       return (
         <>
           <h1>Your withdrawal is on its way</h1>
-          <p>It was sent. Waiting for the Bitcoin network to confirm it, usually within an hour. You can close this page.</p>
+          <p>It was sent. Waiting for the Bitcoin network to confirm it. Only one mining pool, MARA, takes vault transactions, so this usually takes a few hours and can take longer. You can close this page.</p>
           {vault.destination && (
             <>
               <p>Going to:</p>

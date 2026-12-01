@@ -4,8 +4,10 @@ A small web front end for QSB quantum-safe Bitcoin vaults that works only with a
 Three steps, one decision per screen: connect the Ledger, install the QSB app on it, then
 deposit into a vault and later withdraw. The last step works only in the demo so far.
 
-"QSB" is the brand. Vaults use the PQB scheme (QSB v2). The Ledger app itself is named PQB, so the
-UI says so once, where the user has to recognise it on the device.
+"QSB" is the brand. Vaults use the PQB scheme (QSB v2). The Ledger app is named QSB too (app-qsb
+0.3.0 and later); its device screens still say "PQB vault #n". A Ledger that had app-qsb 0.2.0, which
+was named PQB, keeps that app alongside the new one: its vault records stay with it, and it can be
+removed with `ledgerctl delete PQB`.
 
 **Research software, not audited. It targets Bitcoin mainnet.**
 

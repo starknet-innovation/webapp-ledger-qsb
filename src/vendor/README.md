@@ -16,7 +16,7 @@ in the browser; the Ledger signs, and the caller checks that signature before us
 
 ## pqb-ledger
 
-From [app-qsb](https://github.com/starknet-innovation/app-qsb) `clients/js/src` at `8c4fbf6`
+From [app-qsb](https://github.com/starknet-innovation/app-qsb) `clients/js/src` at `1d1fa42` (release 0.3.0)
 (Apache-2.0; see `LICENSE`): the PQB Ledger app's client. Adapted in `app.ts` only: the transport
 takes and returns `Uint8Array` instead of Node's `Buffer`, and the BIP-322 signature is
 base64-encoded with `btoa`, so it runs in a browser. (The 251-byte record length this repository

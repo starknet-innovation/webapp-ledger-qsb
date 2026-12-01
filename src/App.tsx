@@ -148,8 +148,7 @@ export function App() {
             {config.install === "sideload" && (
               <p className="note">
                 Your Ledger will say this app isn't verified by Ledger and ask you to allow it. That's expected: it is
-                research software that Ledger hasn't reviewed. On your Ledger the app is called{" "}
-                <strong>{config.appName}</strong>.
+                research software that Ledger hasn't reviewed.
               </p>
             )}
             {progress === undefined ? (

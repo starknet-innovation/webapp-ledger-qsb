@@ -148,7 +148,7 @@ test(`${device}: signs in to the live QSB service`, { skip: (!process.env.QSB_AP
   assert.match(String(verified.body.token), /^[A-Za-z0-9_-]{43}$/);
 });
 
-// Last: opening another app closes PQB, which ends the Speculos session.
+// Last: opening another app closes QSB, which ends the Speculos session.
 test(`${device}: asking for an app that isn't there reports it missing`, async () => {
   const other = openSession(sdk, sdk.listConnectedDevices()[0].sessionId, {
     appName: "NotInstalled",

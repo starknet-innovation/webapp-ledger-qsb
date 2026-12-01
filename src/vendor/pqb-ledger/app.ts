@@ -82,7 +82,7 @@ export class PqbStatusError extends Error {
   readonly status: StatusName | "UNKNOWN";
   constructor(readonly statusWord: number) {
     const status = STATUS_NAMES.get(statusWord) ?? "UNKNOWN";
-    super(`PQB app refused the command: 0x${statusWord.toString(16).padStart(4, "0")} (${status})`);
+    super(`QSB app refused the command: 0x${statusWord.toString(16).padStart(4, "0")} (${status})`);
     this.status = status;
   }
 }
@@ -130,7 +130,7 @@ const checkVault = (v: number) => {
   if (!Number.isInteger(v) || v < 0 || v >= 2 ** 31) throw new Error(`Invalid vault index: ${v}`);
 };
 
-/** Thin wrapper over the PQB app's APDUs. */
+/** Thin wrapper over the QSB app's APDUs. */
 export class PqbApp {
   constructor(private readonly transport: ApduTransport) {}
 

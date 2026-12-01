@@ -32,7 +32,7 @@ export const demoDevice: Device = {
     installed = true;
   },
   async status() {
-    return { version: "0.2.0", profile: "PQB-v1", vaults, signIn: true };
+    return { version: "0.3.0", profile: "PQB-v1", vaults, signIn: true };
   },
   async depositAddress() {
     return { address: ADDRESS };

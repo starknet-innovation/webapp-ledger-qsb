@@ -6,8 +6,8 @@ g.process.env.QSB_NETWORK = "mainnet";
 export const config = {
   /** Simulated Ledger and service, to walk through the screens without hardware. */
   demo: new URLSearchParams(location.search).has("demo"),
-  /** The app's name on the Ledger. The product is QSB; its Ledger app is called PQB, after the scheme. */
-  appName: import.meta.env.VITE_LEDGER_APP_NAME || "PQB",
+  /** The app's name on the Ledger (app-qsb 0.3.0 and later; 0.2.0 was called PQB). */
+  appName: import.meta.env.VITE_LEDGER_APP_NAME || "QSB",
   /** Ledger Manager provider that lists the app; unset means Ledger's public catalog. */
   provider: import.meta.env.VITE_LEDGER_PROVIDER ? Number(import.meta.env.VITE_LEDGER_PROVIDER) : undefined,
   /**

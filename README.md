@@ -157,7 +157,11 @@ Other safeguards, from an independent review of this flow:
 
 - **Minimum deposit:** a vault must be able to pay its own withdrawal fee later, at five times
   today's rate and at least 20 sat/vB.
-- **Fees:** the withdrawal is quoted above the miner's floor. If fees rise anyway, the page waits
+- **Fees:** vault transactions go to MARA alone, and each pays at least twice MARA's minimum rate,
+  since MARA skips a transaction at its bare minimum whenever its block fills with better-paying
+  ones. A deposit pays exactly twice; a withdrawal pays twice, or the minimum plus 2 sat/vB when
+  that's more (it waits hours for its search and can't be bumped). Only a vault too small for that
+  fee withdraws at the minimum. If fees rise above a finished search's fee anyway, the page waits
   and doesn't ask the Ledger to approve something the miner would refuse.
 - **Funding check:** before a paid search and before the Ledger approves, the Ledger's recorded
   funding must match the service's.

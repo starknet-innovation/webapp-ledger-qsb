@@ -267,15 +267,23 @@ test("a refused deposit is shown on the deposit screen", () => {
   assert.match(s.detail ?? "", /wasn't accepted \(fee too low\)/);
 });
 
+test("a deposit pays MARA twice its minimum", async () => {
+  const { depositRate } = await import("../src/qsb/ledgerBackend.ts");
+  assert.equal(depositRate(minerRate({ submit_fee_rate: 2 })), 4_000n);
+  assert.equal(depositRate(minerRate({ submit_fee_rate: 2, market_rate: 3 })), 6_000n);
+  assert.equal(depositRate(minerRate({ submit_fee_rate: 0.5 })), 2_000n);
+});
+
 test("a deposit must leave a vault that can pay its withdrawal fee", async () => {
   const { minimumDeposit, withdrawalReserve, WITHDRAWAL_VSIZE, vaultStep: step } = await import("../src/qsb/ledgerBackend.ts");
   const { SCRIPT_LEN: len } = await import("../src/vendor/pqb-ledger/pqb.ts");
-  // At 2 sat/vB the floor of 20 sat/vB applies: 1,695 × 20 + dust + the one-input sweep fee.
-  const sweepFee = BigInt(Math.ceil(((4 + 1 + 41 + 1 + 8 + 3 + len + 4) * 4 + 2 + 108) / 4)) * 2n;
+  // At 2 sat/vB the floor of 20 sat/vB applies: 1,695 × 20 + dust + the one-input sweep fee, which
+  // pays MARA twice its minimum (4 sat/vB).
+  const sweepFee = BigInt(Math.ceil(((4 + 1 + 41 + 1 + 8 + 3 + len + 4) * 4 + 2 + 108) / 4)) * 4n;
   assert.equal(withdrawalReserve(2_000n), BigInt(WITHDRAWAL_VSIZE) * 20n + 546n);
   assert.equal(minimumDeposit(len, 2_000n), BigInt(WITHDRAWAL_VSIZE) * 20n + 546n + sweepFee);
   // More inputs, a bigger sweep fee.
-  assert.equal(minimumDeposit(len, 2_000n, 3) - minimumDeposit(len, 2_000n), sweepQuote([0n, 0n, 0n], len, 2_000n).fee - sweepFee);
+  assert.equal(minimumDeposit(len, 2_000n, 3) - minimumDeposit(len, 2_000n), sweepQuote([0n, 0n, 0n], len, 4_000n).fee - sweepFee);
   // At 10 sat/vB the margin applies: five times today's rate.
   assert.ok(minimumDeposit(len, 10_000n) > BigInt(WITHDRAWAL_VSIZE) * 50n);
   const minimumSats = minimumDeposit(len, 2_000n);

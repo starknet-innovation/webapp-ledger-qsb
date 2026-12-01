@@ -104,12 +104,20 @@ export function withdrawalReserve(milliSatPerVb: bigint): bigint {
 }
 
 /**
+ * The rate a deposit pays MARA: twice its minimum (minerRate). A deposit is signed once and can't
+ * be bumped, and at the bare minimum MARA skips it whenever its block fills with better-paying
+ * transactions.
+ */
+export const depositRate = (minerMilliSatPerVb: bigint) => minerMilliSatPerVb * 2n;
+
+/**
  * The least a deposit address must hold before it's moved into a vault: the sweep's own fee (for
- * `inputs` inputs) plus the withdrawal reserve. The deposit itself checks the real quote's amount.
+ * `inputs` inputs, at depositRate) plus the withdrawal reserve. `milliSatPerVb` is MARA's minimum
+ * (minerRate). The deposit itself checks the real quote's amount.
  */
 export function minimumDeposit(vaultScriptLength: number, milliSatPerVb: bigint, inputs = 1): bigint {
   const n = Math.min(Math.max(inputs, 1), MAX_SWEEP_INPUTS);
-  return withdrawalReserve(milliSatPerVb) + sweepQuote(Array<bigint>(n).fill(0n), vaultScriptLength, milliSatPerVb).fee;
+  return withdrawalReserve(milliSatPerVb) + sweepQuote(Array<bigint>(n).fill(0n), vaultScriptLength, depositRate(milliSatPerVb)).fee;
 }
 
 /** MARA's minimum exactly as the SDK checks it (ceilMilliSatPerVb(minerMinimumRate)), in millisat/vB. */
@@ -1118,14 +1126,15 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         const all = await withClient(c, (q) => q.utxos());
         const utxos = byValue(notRefunded(all, liveRefund(c.address, all))).slice(0, MAX_SWEEP_INPUTS);
         if (!utxos.length) throw new Plain("There's no confirmed bitcoin at the deposit address yet.");
-        const rate = minerRate(await c.client.rates());
+        const floor = minerRate(await c.client.rates());
+        const rate = depositRate(floor);
         const quote = sweepQuote(
           utxos.map((u) => BigInt(u.value)),
           vault.scriptHex.length / 2,
           rate,
         );
         // What the vault will hold, after this sweep's real fee, must cover its withdrawal later.
-        if (quote.amount < withdrawalReserve(rate))
+        if (quote.amount < withdrawalReserve(floor))
           throw new Plain("There isn't enough at the deposit address yet: the vault must be able to pay its withdrawal fee later. Send more to the same address.");
         const prepared = await withClient(c, (q) =>
           q.deposits.prepare(vault.id, {

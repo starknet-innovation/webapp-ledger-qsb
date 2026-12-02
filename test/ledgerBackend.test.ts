@@ -366,6 +366,8 @@ function flow(setup: {
   rates?: { submit_fee_rate: number; market_rate?: number };
   utxos?: { txid: string; vout: number; value: string }[];
   status?: Record<string, unknown>;
+  /** What QSB's deposit-status check answers for the vault (deposits.status). */
+  depositStatus?: Record<string, unknown>;
   /** Previous transactions the service returns for /payment-input, by txid. */
   previous?: Map<string, Uint8Array>;
   /** The broadcast endpoint's answer to a raw transaction. */
@@ -465,6 +467,11 @@ function flow(setup: {
           },
         },
         deposits: {
+          async status(id: string) {
+            await auth();
+            log.push(`status ${id}`);
+            return { vault: { ...vault, ...setup.depositStatus }, status: { confirmed: setup.depositStatus?.status === "confirmed" } };
+          },
           async resubmit() {
             log.push("resubmit");
             return { vault: { ...vault, status: "unfunded", funding: undefined }, submission: "rejected", reason: "fee too low" };
@@ -855,4 +862,18 @@ test("verifyRefund refuses a signature by another key", () => {
   forged.updateInput(0, { witnessUtxo: { amount: 10_000n, script: p2wpkh(secp256k1.getPublicKey(other, true), NETWORK).script } });
   forged.signIdx(other, 0);
   assert.throws(() => verifyRefund(tx, publicKey, [forged.getInput(0).partialSig![0][1]]), /doesn't verify/);
+});
+
+test("a mined deposit is checked with QSB, which then records it as confirmed", async () => {
+  const f = flow({ job: null, vault: { status: "submitted" }, depositStatus: { status: "confirmed" } });
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.deepEqual(f.log, [`status ${VAULT_ID}`]);
+  assert.equal(view.step, "in-vault");
+
+  const unmined = flow({ job: null, vault: { status: "submitted" }, depositStatus: { status: "submitted" } });
+  assert.equal((await unmined.backend.snapshot(quiet)).vault!.step, "depositing");
+
+  const confirmed = flow({ job: null });
+  await confirmed.backend.snapshot(quiet);
+  assert.ok(!confirmed.log.some((l) => l.startsWith("status")), "a confirmed vault isn't checked again");
 });

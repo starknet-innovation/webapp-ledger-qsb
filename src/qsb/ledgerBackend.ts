@@ -1025,6 +1025,13 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
             waiting = await pending.get(vault.id);
           }
         }
+        // QSB records a deposit as confirmed only when asked for its funding status; the vault
+        // list alone stays "submitted" after the deposit is mined.
+        if (c.serviceVault?.status === "submitted") {
+          const id = c.serviceVault.id;
+          const answer = await withClient(c, (q) => q.deposits.status(id)).catch(() => undefined);
+          if (answer) c.serviceVault = answer.vault;
+        }
         const current = c.serviceVault ?? null;
         const funded = !!current && current.status !== "unfunded";
         const job = funded ? await newestJob(c, current.id) : undefined;

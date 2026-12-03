@@ -5,7 +5,7 @@
 //
 // Approving on the device is automated through Speculos's own API (screen text and buttons), so
 // the sign-in approval tests run on Nano S Plus only; the touch models get the refusal test.
-// With QSB_API set (e.g. https://d1pjwwq89sze3g.cloudfront.net) it also signs in to that QSB
+// With QSB_API set (e.g. https://qsbvault.app) it also signs in to that QSB
 // service for real: a session for vault 0's deposit address, nothing else.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -128,13 +128,11 @@ test(`${device}: declining on the device is reported as declined`, { skip: !nano
 test(`${device}: signs in to the live QSB service`, { skip: (!process.env.QSB_API && "set QSB_API to run") || (!nano && "approval automation is Nano-only") }, async () => {
   const api = `${process.env.QSB_API!.replace(/\/$/, "")}/v1`;
   const post = async (path: string, body: unknown) => {
-    const json = JSON.stringify(body);
-    const hash = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json))).toString("hex");
     const response = await fetch(api + path, {
       method: "POST",
       redirect: "error",
-      headers: { "content-type": "application/json", "x-amz-content-sha256": hash },
-      body: json,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
     });
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   };

@@ -34,9 +34,9 @@ Settings are in [.env.example](.env.example). WebHID needs Chrome, Edge or Brave
 ## Publish
 
 Every push to `main` builds and publishes to GitHub Pages
-([workflow](.github/workflows/pages.yml)). The build takes `VITE_QSB_API`, `VITE_LEDGER_PROVIDER`
-and `VITE_LEDGER_APP_NAME` from the repository's Actions variables. Pages is a different origin
-from the QSB service, so `VITE_QSB_API` must be set and the service must allow that origin.
+([workflow](.github/workflows/pages.yml)). The published site talks to the QSB service at
+[https://qsbvault.app](https://qsbvault.app). The build takes `VITE_LEDGER_PROVIDER`,
+`VITE_LEDGER_INSTALL` and `VITE_LEDGER_APP_NAME` from the repository's Actions variables.
 
 ## Installing the QSB app
 
@@ -190,5 +190,6 @@ Also open:
   derivation compatibility with the BIP draft 0.2.0; the rest (vault directory and journal, chain
   checks before allocating and withdrawing, restoration) is the host's job, and no client
   implements it yet.
-- **The QSB service's CORS** allows the Pages origin in qsb-app's source since `5874874`; whether
-  the deployed service has it was not re-checked.
+- **The QSB service's CORS** at https://qsbvault.app allows the Pages origin
+  (`https://starknet-innovation.github.io`), checked 3 December 2026. Sign-in sends `content-type`
+  and, once signed in, `X-Qsb-Authorization`, which that host's preflight allows.

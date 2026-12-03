@@ -436,6 +436,11 @@ function flow(setup: {
       const raw = setup.previous?.get(point.txid);
       return raw ? new Response(JSON.stringify({ previousTxHex: hex.encode(raw) })) : new Response("{}", { status: 404 });
     }
+    if (String(url).includes("/auth/")) {
+      // Sign-in sends the headers qsbvault.app's preflight allows.
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("x-amz-content-sha256"), null);
+    }
     const body = String(url).endsWith("/auth/challenge") ? { id: "c", message: "sign me" } : { token: "t".repeat(43) };
     return new Response(JSON.stringify(body), { status: 200 });
   }) as unknown as typeof globalThis.fetch;

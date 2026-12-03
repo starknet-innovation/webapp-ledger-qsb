@@ -52,7 +52,8 @@ jobs:
       - name: Build
         run: npm run build
         env:
-          VITE_QSB_API: ${{ vars.VITE_QSB_API }}
+          # The published site uses https://qsbvault.app. Pages is another origin; that service allows it.
+          VITE_QSB_API: https://qsbvault.app
           VITE_LEDGER_PROVIDER: ${{ vars.VITE_LEDGER_PROVIDER }}
           VITE_LEDGER_INSTALL: ${{ vars.VITE_LEDGER_INSTALL }}
           VITE_LEDGER_APP_NAME: ${{ vars.VITE_LEDGER_APP_NAME }}

@@ -3,6 +3,9 @@ const g = globalThis as { process?: { env: Record<string, string | undefined> } 
 g.process ??= { env: {} };
 g.process.env.QSB_NETWORK = "mainnet";
 
+/** The QSB service. A production build talks to it directly; `npm run dev` proxies `/v1` there. */
+const QSB_API = "https://qsbvault.app";
+
 export const config = {
   /** Simulated Ledger and service, to walk through the screens without hardware. */
   demo: new URLSearchParams(location.search).has("demo"),
@@ -27,6 +30,9 @@ export const config = {
    * QSB service relays vault deposits only. Default: mempool.space's public API.
    */
   broadcastUrl: import.meta.env.VITE_BROADCAST_URL || "https://mempool.space/api/tx",
-  /** Origin of the QSB service; defaults to the page's own origin. */
-  api: import.meta.env.VITE_QSB_API || location.origin,
+  /**
+   * Origin of the QSB service. `VITE_QSB_API` overrides it. In development, requests stay on this
+   * page's origin and the dev server forwards `/v1` to the service, so the browser stays same-origin.
+   */
+  api: import.meta.env.VITE_QSB_API || (import.meta.env.DEV ? location.origin : QSB_API),
 };

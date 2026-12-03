@@ -7,9 +7,7 @@ const shim = (name: string) => fileURLToPath(new URL(`./src/shims/${name}.ts`, i
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
   // In development, /v1 is forwarded to the QSB service so the browser stays same-origin.
-  const proxy = env.QSB_API_ORIGIN
-    ? { "/v1": { target: env.QSB_API_ORIGIN, changeOrigin: true } }
-    : undefined;
+  const proxy = { "/v1": { target: env.QSB_API_ORIGIN || "https://qsbvault.app", changeOrigin: true } };
   return {
     // Relative asset paths, so the build works under a GitHub Pages project path.
     base: "./",

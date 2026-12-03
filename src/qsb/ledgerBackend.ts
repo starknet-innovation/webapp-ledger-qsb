@@ -750,13 +750,12 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   /** A POST to the QSB service; with `token`, as the signed-in deposit address. */
   const post = async <T>(path: string, body: unknown, token?: string): Promise<T> => {
     const json = JSON.stringify(body);
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json)));
     const response = await fetcher(`${(await origin()).replace(/\/$/, "")}/v1${path}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        // CloudFront needs the body's hash on every POST to the QSB service.
-        "x-amz-content-sha256": hex.encode(digest),
+        // qsbvault.app accepts this body as sent. Its browser preflight allows content-type and
+        // X-Qsb-Authorization.
         ...(token ? { "X-Qsb-Authorization": `Bearer ${token}` } : {}),
       },
       body: json,

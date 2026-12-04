@@ -432,7 +432,12 @@ function StepScreen(props: VaultScreenProps) {
               <>
                 <h1>Bitcoin is waiting at your deposit address</h1>
                 <p className="amount">{btc(vault.waitingSats)}</p>
-                {vault.detail && <p>{vault.detail}</p>}
+                <p id="sweep-minimum">
+                  {vault.minimumSats !== undefined
+                    ? <>Moving bitcoin into this vault currently requires at least <strong>{btc(vault.minimumSats)}</strong>.</>
+                    : "This balance is below the current sweep minimum."}{" "}
+                  The minimum covers the sweep fee and leaves enough in the vault for a later withdrawal. This page checks fees automatically.
+                </p>
               </>
             ) : (
               <>
@@ -440,9 +445,16 @@ function StepScreen(props: VaultScreenProps) {
                 <p>Track the refund below or create a fresh vault for your next deposit.</p>
               </>
             )}
-            <button className="primary" disabled={busy} onClick={() => createVault(true)}>
-              Create a new vault
-            </button>
+            <div className="vault-actions">
+              {vault.waitingSats > 0n && (
+                <button className="primary" disabled aria-describedby="sweep-minimum">
+                  Move it into your vault
+                </button>
+              )}
+              <button className={vault.waitingSats > 0n ? "secondary" : "primary"} disabled={busy} onClick={() => createVault(true)}>
+                Create a new vault
+              </button>
+            </div>
             {feedback}
             <p className="small meta">Vault #{vault.v} · fingerprint {vault.fingerprint}</p>
           </>

@@ -12,6 +12,8 @@ export default defineConfig(({ mode }) => {
     // Relative asset paths, so the build works under a GitHub Pages project path.
     base: "./",
     plugins: [react()],
+    // Vite replaces process.env in production. Preserve the SDK's explicit Bitcoin network.
+    define: { "process.env.QSB_NETWORK": JSON.stringify("mainnet") },
     resolve: {
       // The QSB SDK is built for Node. These are the only Node pieces it imports.
       alias: {

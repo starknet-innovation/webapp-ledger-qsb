@@ -6,7 +6,7 @@
 // QsbClient per vault index v. The Ledger signs a deposit only as a sweep (exactly one output, into
 // the vault's script), so a deposit moves everything at the deposit address with no change.
 //
-// Vault discovery: the newest record on the Ledger that isn't retired is the current vault. If the
+// Vault discovery: the newest record on the Ledger that isn't retired opens by default. If the
 // service doesn't know it (createVault was interrupted between the Ledger and the service), the
 // snapshot still shows it from its deposit address, and the next createVault or deposit finishes
 // the registration before anything moves into the vault. Nothing is ever swept into an unregistered
@@ -32,7 +32,7 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base64, hex } from "@scure/base";
 import { Address, NETWORK, OutScript, RawTx, SigHash, Transaction, p2pkh, p2wpkh } from "@scure/btc-signer";
-import { Plain, type Device, type PqbApp, type Say } from "../ledger/session";
+import { Plain, PqbStatusError, type Device, type PqbApp, type Say } from "../ledger/session";
 import { fingerprint, SCRIPT_LEN } from "../vendor/pqb-ledger/pqb";
 import type { VaultRecord } from "../vendor/pqb-ledger/pqb";
 import type { Backend, Snapshot, VaultStep, VaultView } from "./backend";
@@ -379,7 +379,7 @@ export function vaultStep(input: StepInput): { step: VaultStep; detail?: string;
         : undefined;
     if (input.waitingSats === 0n) return { step: "awaiting-bitcoin" };
     if (input.minimumSats !== undefined && (input.sweepableSats ?? input.waitingSats) < input.minimumSats)
-      return { step: "awaiting-bitcoin", detail: "That's not enough yet. Send more to the same address." };
+      return { step: "awaiting-bitcoin", detail: "This is below the minimum needed to move it into this vault." };
     return rejected ? { step: "ready-to-deposit", detail: rejected } : { step: "ready-to-deposit" };
   }
   if (vault.status === "submitted") return { step: "depositing" };
@@ -700,8 +700,22 @@ export type LedgerBackendOptions = {
 /** A submitted withdrawal's status is checked at most this often (the webapp's own pace, docs/API.md). */
 const STATUS_MS = 60_000;
 
+/** qsbvault.app's CORS policy does not allow the SDK's legacy CloudFront body hash header. */
+export function qsbFetch(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
+  return (input, init) => {
+    if (typeof input === "string" && input.startsWith("https://qsbvault.app/v1/") && init?.headers) {
+      const headers = new Headers(init.headers);
+      headers.delete("x-amz-content-sha256");
+      return fetch(input, { ...init, headers, redirect: "error" });
+    }
+    return fetch(input, { ...init, redirect: "error" });
+  };
+}
+
 export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}): Backend {
   let say: Say = () => {};
+  let selectedIndex: number | undefined;
+  let allocationAfter: number | undefined;
   const currentSay = () => say;
   const now = options.now ?? Date.now;
   const journal = localJournal(options.storage, options.persist);
@@ -722,7 +736,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   /** Signed refunds by deposit address: a retry resends these bytes; dropped once their inputs are spent. */
   const refunds = localRefunds(options.storage);
 
-  const fetcher: typeof fetch = (input, init) => (options.fetch ?? globalThis.fetch)(input, { ...init, redirect: "error" });
+  const fetcher = qsbFetch((input, init) => (options.fetch ?? globalThis.fetch)(input, init));
   let api: Promise<string> | undefined;
   const origin = () => (api ??= options.api !== undefined ? Promise.resolve(options.api) : import("../env").then((m) => m.config.api));
   let broadcastTo: Promise<string> | undefined;
@@ -836,12 +850,13 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
     return c;
   };
 
-  /** The newest vault on the Ledger that isn't retired, or null. */
-  const discover = (): Promise<Current | null> =>
+  const discover = () =>
     device.use(HINT.read, currentSay(), async (app) => {
       const records = (await app.getRecords()).filter((r) => r.state !== "retired").sort((a, b) => b.v - a.v);
-      const r = records[0];
-      return r ? open(app, r) : null;
+      const record = selectedIndex === undefined ? records[0] : records.find((r) => r.v === selectedIndex);
+      if (!record && selectedIndex !== undefined)
+        throw new Plain(`Vault #${selectedIndex} is no longer available on this Ledger. Reconnect to load its vaults.`);
+      return { current: record ? await open(app, record) : null, vaultIndices: records.map((r) => r.v) };
     });
 
   /** Runs `work` with c's client, signing in again once if the session expired. */
@@ -929,7 +944,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   };
 
   const needCurrent = async () => {
-    const c = await discover();
+    const { current: c } = await discover();
     if (!c) throw new Plain("There's no vault on this Ledger yet. Create one first.");
     return c;
   };
@@ -1001,10 +1016,15 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   };
 
   return {
+    selectVault(index) {
+      selectedIndex = index;
+    },
+
     snapshot: (s) =>
       serial(s, "Couldn't read your vault. Try again in a moment.", async (): Promise<Snapshot> => {
-        const c = await discover();
-        if (!c) return { vault: null };
+        const { current: c, vaultIndices } = await discover();
+        if (!c) return { vault: null, vaultIndices };
+        selectedIndex ??= c.v;
         // Both may need a sign-in: they share one (see credentials).
         const [allUtxos, vault] = await Promise.all([withClient(c, (q) => q.utxos()), serviceVault(c)]);
         const refund = liveRefund(c.address, allUtxos);
@@ -1074,6 +1094,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           fingerprint: c.fingerprint,
           step,
           depositAddress: c.address,
+          ...(current === null ? { registrationPending: true } : {}),
           waitingSats,
           ...(minimumSats !== undefined ? { minimumSats } : {}),
           ...(current?.funding ? { vaultSats: BigInt(current.funding.value) } : {}),
@@ -1087,24 +1108,52 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           ...(refund?.broadcast ? { refundTxid: refund.txid } : {}),
           ...(job ? { reference: job.id } : current ? { reference: current.id } : {}),
         };
-        return { vault: view };
+        return { vault: view, vaultIndices };
       }),
 
-    createVault: (s) =>
-      serial(s, "The vault wasn't created. Try again.", async () => {
-        // Finish an interrupted registration (seen by the last snapshot) instead of creating another vault.
-        const last = await discover();
-        if (last && last.serviceVault === null) {
-          await register(last);
+    createVault: (s, options) =>
+      serial(s, "Couldn't start vault setup. Check that the Ledger is connected and the QSB app is open.", async () => {
+        const { current: selected, vaultIndices } = await discover();
+        const latestIndex = vaultIndices[0] ?? -1;
+        const setup = async (c: Current, retry: boolean) => {
+          try {
+            if (!retry || !(await serviceVault(c))) await register(c);
+          } catch (error) {
+            const reason = plain(error, "Try finishing setup again from this vault.");
+            throw new Plain(`Vault #${c.v} is on your Ledger, but QSB setup is incomplete. ${reason.message}`, { cause: error });
+          }
+        };
+        // The device may have kept the record even if the host lost the allocation response.
+        if (allocationAfter !== undefined && latestIndex > allocationAfter) {
+          selectedIndex = latestIndex;
+          allocationAfter = undefined;
+          await setup(await needCurrent(), true);
           return;
         }
-        const { v } = await device.use(HINT.create, s, (app) => app.allocate());
-        const c = await device.use(HINT.read, s, async (app) => {
-          const record = (await app.getRecords()).find((r) => r.v === v);
-          if (!record) throw new Error("The Ledger didn't keep the new vault.");
-          return open(app, record);
-        });
-        await register(c);
+        if (!options?.newVault && selected?.serviceVault === null) {
+          await setup(selected, true);
+          return;
+        }
+        allocationAfter = latestIndex;
+        let v: number;
+        try {
+          ({ v } = await device.use(HINT.create, s, (app) => app.allocate()));
+        } catch (error) {
+          if (error instanceof PqbStatusError) {
+            if (error.status === "NO_HISTORY")
+              throw new Plain("This Ledger can't safely choose a new vault index because it doesn't have this seed's vault history.", { cause: error });
+            if (error.status === "NO_ROOM")
+              throw new Plain("The QSB app has no room for another vault record on this Ledger.", { cause: error });
+            if (error.statusWord === 0x6901)
+              throw new Plain("Dismiss the status screen on your Ledger, then try again.", { cause: error });
+          }
+          throw plain(error, "Couldn't confirm that the Ledger created a vault. Check the Ledger before trying again.");
+        }
+        selectedIndex = v;
+        allocationAfter = undefined;
+        const c = await needCurrent();
+        c.serviceVault = null;
+        await setup(c, false);
       }),
 
     showDepositAddress: (s) =>

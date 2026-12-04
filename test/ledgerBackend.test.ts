@@ -8,7 +8,7 @@ import { base64 } from "@scure/base";
 import { NETWORK, Transaction, p2wpkh } from "@scure/btc-signer";
 
 process.env.QSB_NETWORK ??= "mainnet";
-const { feeRateText, localJournal, localPendingDeposits, minerRate, sweepQuote, sweepSigner, sweepVsize, vaultStep } = await import(
+const { feeRateText, localJournal, localPendingDeposits, minerRate, qsbFetch, sweepQuote, sweepSigner, sweepVsize, vaultStep } = await import(
   "../src/qsb/ledgerBackend.ts"
 );
 const { shellLock } = await import("../src/qsb/deviceVault.ts");
@@ -19,6 +19,21 @@ const opts = { allowUnknownInputs: true, allowUnknownOutputs: true };
 
 test("the PQB v1 vault script is 4,696 bytes", () => {
   assert.equal(SCRIPT_LEN, 4696);
+});
+
+test("SDK writes omit the CloudFront body hash only on qsbvault.app", async () => {
+  const hashes: (string | null)[] = [];
+  const fetcher = qsbFetch(async (_input, init) => {
+    const headers = new Headers(init?.headers);
+    hashes.push(headers.get("x-amz-content-sha256"));
+    assert.equal(headers.get("X-Qsb-Authorization"), "Bearer session");
+    assert.equal(init?.body, "{}");
+    return new Response("{}");
+  });
+  const init = { method: "POST", body: "{}", headers: { "x-amz-content-sha256": "hash", "X-Qsb-Authorization": "Bearer session" } };
+  await fetcher("https://qsbvault.app/v1/vaults", init);
+  await fetcher("https://custom.test/v1/vaults", init);
+  assert.deepEqual(hashes, [null, "hash"]);
 });
 
 test("sweep vsize and fee match the SDK's no-change funding estimate", () => {
@@ -288,7 +303,7 @@ test("a deposit must leave a vault that can pay its withdrawal fee", async () =>
   assert.ok(minimumDeposit(len, 10_000n) > BigInt(WITHDRAWAL_VSIZE) * 50n);
   const minimumSats = minimumDeposit(len, 2_000n);
   assert.deepEqual(step({ vault: { status: "unfunded" }, waitingSats: minimumSats - 1n, minimumSats }).step, "awaiting-bitcoin");
-  assert.match(step({ vault: { status: "unfunded" }, waitingSats: minimumSats - 1n, minimumSats }).detail ?? "", /not enough/);
+  assert.match(step({ vault: { status: "unfunded" }, waitingSats: minimumSats - 1n, minimumSats }).detail ?? "", /below the minimum/);
   assert.equal(step({ vault: { status: "unfunded" }, waitingSats: minimumSats, minimumSats }).step, "ready-to-deposit");
   // What one sweep can take decides, not everything at the address.
   assert.equal(step({ vault: { status: "unfunded" }, waitingSats: minimumSats, sweepableSats: minimumSats - 1n, minimumSats }).step, "awaiting-bitcoin");
@@ -372,6 +387,7 @@ function flow(setup: {
   previous?: Map<string, Uint8Array>;
   /** The broadcast endpoint's answer to a raw transaction. */
   broadcast?: (rawHex: string) => Response;
+  allocate?: "ok" | "response-lost";
 }) {
   const { map, storage } = memoryStorage();
   const log: string[] = [];
@@ -391,12 +407,25 @@ function flow(setup: {
   };
   const refundCalls: { v: number; unsigned: Uint8Array; previous: Uint8Array[] }[] = [];
   const broadcasts: string[] = [];
+  const records = [record];
+  const verifiedAddresses: number[] = [];
+  let allocations = 0;
+  const nextPublicKey = secp256k1.getPublicKey(new Uint8Array(32).fill(9));
+  const nextAddress = p2wpkh(nextPublicKey, NETWORK).address!;
   const app = {
     async getRecords() {
-      return [record];
+      return records;
     },
-    async getDepositAddress() {
-      return deposit;
+    async allocate() {
+      allocations++;
+      const v = records.length;
+      records.push({ ...record, v, funding: null, scriptHash: new Uint8Array(32).fill(9) });
+      if (setup.allocate === "response-lost") throw new Error("USB disconnected");
+      return { v };
+    },
+    async getDepositAddress(v: number, verify?: boolean) {
+      if (verify) verifiedAddresses.push(v);
+      return v === 0 ? deposit : { address: nextAddress, publicKey: nextPublicKey };
     },
     // A Ledger holding the deposit key: real BIP-143 signatures over the streamed transaction.
     async signRefund(v: number, unsigned: Uint8Array, previous: Uint8Array[]) {
@@ -417,11 +446,11 @@ function flow(setup: {
       hints.push(hint);
       return work(app as never);
     },
-    async signIn() {
+    async signIn(v: number) {
       signIns++;
       // Slow enough that a second request would start its own sign-in without single-flight.
       await new Promise((r) => setTimeout(r, 5));
-      return { address: deposit.address, signature: "sig" };
+      return { address: v === 0 ? deposit.address : nextAddress, signature: "sig" };
     },
   };
   const fetch = (async (url: string, init?: RequestInit) => {
@@ -460,7 +489,7 @@ function flow(setup: {
       return {
         async utxos() {
           await auth();
-          return setup.utxos ?? [];
+          return o.signer.address === nextAddress ? [] : setup.utxos ?? [];
         },
         async rates() {
           return setup.rates ?? { submit_fee_rate: 5 };
@@ -518,10 +547,44 @@ function flow(setup: {
     },
   });
   const journalKey = `qsb-journal:${intentKey(hex.encode(SCRIPT_HASH))}`;
-  return { backend, map, log, hints, journalKey, refundCalls, broadcasts, signIns: () => signIns, persisted: () => persisted };
+  return {
+    backend, map, log, hints, journalKey, refundCalls, broadcasts, verifiedAddresses,
+    signIns: () => signIns, persisted: () => persisted, allocations: () => allocations,
+  };
 }
 const quiet = () => {};
 const withdrawHint = "Check the withdrawal on your Ledger, then approve.";
+
+for (const outcome of ["ok", "response-lost"] as const) {
+  test(`the old funded address stays accessible when a new vault is allocated (${outcome})`, async () => {
+    const f = flow({
+      allocate: outcome,
+      vault: { status: "unfunded", funding: undefined },
+      utxos: [{ txid: "aa".repeat(32), vout: 0, value: "50000" }],
+    });
+    const old = await f.backend.snapshot(quiet);
+    assert.deepEqual(old.vaultIndices, [0]);
+    assert.equal(old.vault?.waitingSats, 50_000n);
+    // The test double has no menu points. Registration fails after allocating on the device.
+    await assert.rejects(f.backend.createVault(quiet, { newVault: true }), outcome === "ok" ? /Vault #1 is on your Ledger/ : /Couldn't confirm/);
+    await assert.rejects(
+      f.backend.createVault(quiet, outcome === "response-lost" ? { newVault: true } : undefined),
+      /Vault #1 is on your Ledger/,
+    );
+    assert.equal(f.allocations(), 1);
+    const next = await f.backend.snapshot(quiet);
+    assert.deepEqual(next.vaultIndices, [1, 0]);
+    assert.equal(next.vault?.v, 1);
+    assert.equal(next.vault.registrationPending, true);
+    f.backend.selectVault(0);
+    const previous = await f.backend.snapshot(quiet);
+    assert.equal(previous.vault?.v, 0);
+    assert.equal(previous.vault.waitingSats, 50_000n);
+    assert.equal(previous.vault.refundableSats, 50_000n);
+    await f.backend.showDepositAddress(quiet);
+    assert.deepEqual(f.verifiedAddresses, [0]);
+  });
+}
 
 test("M1: a snapshot signs in once, though two requests need the session at the same time", async () => {
   const f = flow({ vault: { status: "unfunded", funding: undefined }, utxos: [{ txid: "aa".repeat(32), vout: 0, value: "1000" }] });

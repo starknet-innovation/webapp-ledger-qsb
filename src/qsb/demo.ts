@@ -1,12 +1,12 @@
 // A simulated Ledger and QSB service (add ?demo to the address). No device, no network, no bitcoin.
 // Other screens: ?demo=fail (the withdrawal needs the operator), ?demo=pause (the search pauses),
 // ?demo=fees (fees rose before approval), ?demo=uncertain (the send is being checked),
-// ?demo=leftover (bitcoin left at the deposit address, which can be sent back).
+// ?demo=leftover (bitcoin left at the deposit address), ?demo=underfunded (below the sweep minimum).
 import type { Device, Say } from "../ledger/device";
-import type { Backend, Snapshot, VaultView } from "./backend";
+import type { Backend, VaultView } from "./backend";
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const ADDRESS = "bc1qdemo0000000000000000000000000000000demo";
+const addressFor = (v: number) => `bc1qdemo${v.toString(16).padStart(31, "0")}demo`;
 const DEPOSIT_TXID = "d".repeat(64);
 const WITHDRAW_TXID = "e".repeat(64);
 const REFUND_TXID = "b".repeat(64);
@@ -34,8 +34,8 @@ export const demoDevice: Device = {
   async status() {
     return { version: "0.3.0", profile: "PQB-v1", vaults, signIn: true };
   },
-  async depositAddress() {
-    return { address: ADDRESS };
+  async depositAddress(v) {
+    return { address: addressFor(v) };
   },
   async use() {
     throw new Error("The demo has no Ledger.");
@@ -50,7 +50,8 @@ const fingerprintFor = (v: number) =>
   Array.from({ length: 4 }, (_, i) => ((0x6c37 + v * 0x1f3d + i * 0x9e27) & 0xffff).toString(16).padStart(4, "0")).join(" ");
 
 export function demoBackend(): Backend {
-  const state: Snapshot = { vault: null };
+  const vaultByIndex = new Map<number, VaultView>();
+  let selected: VaultView | null = null;
   let signedIn = false;
   const variant = new URLSearchParams(location.search).get("demo");
   let failNext = variant === "fail";
@@ -64,14 +65,14 @@ export function demoBackend(): Backend {
     say("");
   };
   const vault = () => {
-    if (!state.vault) throw new Error("You don't have a vault yet.");
-    return state.vault;
+    if (!selected) throw new Error("You don't have a vault yet.");
+    return selected;
   };
-  /** Moves the vault on after `ms`, if it is still the same vault at the same step. */
+  /** Moves a vault on after `ms` if it is still at the same step. */
   const later = (ms: number, from: VaultView, change: Partial<VaultView>) => {
     const step = from.step;
     setTimeout(() => {
-      if (state.vault === from && from.step === step) Object.assign(from, change);
+      if (from.step === step) Object.assign(from, change);
     }, ms);
   };
 
@@ -81,17 +82,29 @@ export function demoBackend(): Backend {
         await approve(say, "Approve the sign-in on your Ledger.");
         signedIn = true;
       }
-      return structuredClone(state);
+      return { vault: structuredClone(selected), vaultIndices: [...vaultByIndex.keys()].reverse() };
+    },
+    selectVault(index) {
+      const target = vaultByIndex.get(index);
+      if (!target) throw new Error("That vault is not available.");
+      selected = target;
     },
     async createVault(say) {
       await approve(say, "On your Ledger, approve creating the vault (1 of 3).");
       await approve(say, "On your Ledger, approve sharing the vault's details (2 of 3).");
       await approve(say, "On your Ledger, approve the sign-in (3 of 3).");
       const v = vaults++;
-      const created: VaultView = { v, fingerprint: fingerprintFor(v), step: "awaiting-bitcoin", depositAddress: ADDRESS, waitingSats: 0n, minimumSats: 41_000n };
-      state.vault = created;
+      const created: VaultView = { v, fingerprint: fingerprintFor(v), step: "awaiting-bitcoin", depositAddress: addressFor(v), waitingSats: 0n, minimumSats: 41_000n };
+      vaultByIndex.set(v, created);
+      selected = created;
       // Someone sends bitcoin to the deposit address and it confirms.
-      later(5000, created, { step: "ready-to-deposit", waitingSats: 250_000n, minimumSats: undefined, refundableSats: 250_000n });
+      later(
+        5000,
+        created,
+        variant === "underfunded"
+          ? { waitingSats: 12_000n, refundableSats: 12_000n, detail: "The balance is below the minimum needed to move it into this vault." }
+          : { step: "ready-to-deposit", waitingSats: 250_000n, minimumSats: undefined, refundableSats: 250_000n },
+      );
     },
     async showDepositAddress(say) {
       await approve(say, "Compare the address on your Ledger with the one on this page.");
@@ -123,7 +136,7 @@ export function demoBackend(): Backend {
       } else if (feesNext) {
         feesNext = false;
         later(6000, current, { step: "waiting-for-fees" });
-        setTimeout(() => state.vault === current && current.step === "waiting-for-fees" && Object.assign(current, { step: "ready-to-approve" }), 14000);
+        setTimeout(() => current.step === "waiting-for-fees" && Object.assign(current, { step: "ready-to-approve" }), 14000);
       } else later(8000, current, { step: "ready-to-approve" });
     },
     async resumeWithdrawal() {
@@ -137,7 +150,7 @@ export function demoBackend(): Backend {
       await approve(say, "On your Ledger, check the address and amount, then approve the withdrawal.");
       Object.assign(current, { step: variant === "uncertain" ? "checking-send" : "sending", txid: WITHDRAW_TXID });
       if (variant === "uncertain") later(6000, current, { step: "sending" });
-      setTimeout(() => state.vault === current && current.step === "sending" && Object.assign(current, { step: "sent" }), variant === "uncertain" ? 14000 : 8000);
+      setTimeout(() => current.step === "sending" && Object.assign(current, { step: "sent" }), variant === "uncertain" ? 14000 : 8000);
     },
     async refund(destination, say) {
       const current = vault();

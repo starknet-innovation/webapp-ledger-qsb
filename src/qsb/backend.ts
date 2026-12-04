@@ -2,13 +2,13 @@
 // - src/qsb/ledgerBackend.ts: the PQB Ledger app (device-held vault) and the QSB SDK/service;
 // - src/qsb/demo.ts: a simulation for `?demo`.
 //
-// One vault at a time: the newest vault this Ledger created that isn't finished, else none.
+// The user can choose among the Ledger's vaults. The newest opens by default.
 // A vault takes one deposit (everything at its deposit address, swept in one transaction) and
 // one withdrawal (everything, to one address, after a search that takes hours).
 import type { Say } from "../ledger/session";
 
 export type VaultStep =
-  /** Created on the Ledger, registered with QSB, nothing at its deposit address yet. */
+  /** The deposit address is empty or has too little confirmed bitcoin to move into the vault. */
   | "awaiting-bitcoin"
   /** Enough confirmed bitcoin at the deposit address (at least `minimumSats`), ready to be moved in. */
   | "ready-to-deposit"
@@ -46,6 +46,8 @@ export type VaultView = {
   step: VaultStep;
   /** The vault's own deposit address (P2WPKH, derived on the Ledger). */
   depositAddress: string;
+  /** The Ledger has allocated this vault, but QSB has not registered it yet. */
+  registrationPending?: boolean;
   /** Confirmed sats waiting at the deposit address (what a deposit would sweep, before fee). */
   waitingSats: bigint;
   /**
@@ -83,6 +85,8 @@ export type VaultView = {
 };
 
 export type Snapshot = {
+  /** Vault indices on this Ledger, newest first. */
+  vaultIndices: number[];
   /** The current vault, or null when the user has none in progress. */
   vault: VaultView | null;
 };
@@ -90,11 +94,13 @@ export type Snapshot = {
 export interface Backend {
   /** Reads the Ledger and the QSB service. May ask the Ledger to approve a sign-in (`say` tells the user). */
   snapshot(say: Say): Promise<Snapshot>;
+  /** Selects which Ledger vault subsequent reads and actions address. */
+  selectVault(index: number): void;
   /**
    * Creates a vault on the Ledger and registers it with QSB. Three approvals on the device: create
    * the vault, export its menu points to the solver, sign in. Resolves once it's registered.
    */
-  createVault(say: Say): Promise<void>;
+  createVault(say: Say, options?: { newVault: true }): Promise<void>;
   /** Shows the current vault's deposit address on the Ledger so the user can compare it. */
   showDepositAddress(say: Say): Promise<void>;
   /** Sweeps everything at the deposit address into the vault (approve on the Ledger), then sends it. */

@@ -125,13 +125,17 @@ Flex and Apex P have only run on Speculos.
 
 With a real Ledger the site connects, installs the app, opens it and reads its version and vault
 count. **The vault flow (create, deposit, withdraw) is built but off** unless the site is built with
-`VITE_VAULT_FLOW=on`: no one-input PQB withdrawal has been solved and spent on mainnet yet, so a
-deposit isn't yet known to come back. `?demo` walks through every screen.
+`VITE_VAULT_FLOW=on`. [Fireblocks confirmed a one-input PQB spend on mainnet](https://github.com/fireblocks-labs/pqb#on-mainnet).
+A mainnet round trip through this Ledger webapp and qsbvault.app still needs verification.
+`?demo` walks through every screen.
 
 ## The vault flow
 
 A vault is created and held on the Ledger; the QSB service registers it, relays its deposit and runs
 the withdrawal's search. Every step that moves or reveals something is approved on the device.
+Once QSB reports confirmed bitcoin at the deposit address, the page hides that address. You can
+create a new vault and return to the existing one using the Ledger vault picker to move or refund
+its bitcoin when eligible.
 
 | Step | On the Ledger | With the QSB service (SDK) |
 | --- | --- | --- |

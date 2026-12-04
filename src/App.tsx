@@ -197,25 +197,29 @@ type Say = (hint: string) => void;
 
 function Vault({ backend }: { backend: Backend }) {
   const [snap, setSnap] = useState<Snapshot>();
+  const [vaultIndices, setVaultIndices] = useState<number[]>([]);
   const [loadError, setLoadError] = useState("");
   const [loadHint, setLoadHint] = useState("");
   const action = useAction();
   // No polling while an action or another read is running: both may need the Ledger.
   const working = useRef(false);
-  const reading = useRef(false);
+  const reading = useRef<Promise<void> | undefined>(undefined);
 
-  const refresh = useCallback(async () => {
-    if (reading.current) return;
-    reading.current = true;
-    try {
-      setSnap(await backend.snapshot(setLoadHint));
-      setLoadError("");
-    } catch (e) {
-      setLoadError(message(e));
-    } finally {
-      reading.current = false;
-      setLoadHint("");
-    }
+  const refresh = useCallback(() => {
+    if (reading.current) return reading.current;
+    const pending = backend.snapshot(setLoadHint)
+      .then((next) => {
+        setSnap(next);
+        setVaultIndices(next.vaultIndices);
+        setLoadError("");
+      })
+      .catch((e: unknown) => setLoadError(message(e)))
+      .finally(() => {
+        reading.current = undefined;
+        setLoadHint("");
+      });
+    reading.current = pending;
+    return pending;
   }, [backend]);
 
   useEffect(() => {
@@ -224,46 +228,77 @@ function Vault({ backend }: { backend: Backend }) {
     return () => clearInterval(timer);
   }, [refresh]);
 
-  const act = (work: (say: Say) => Promise<void>) =>
-    action.run(async (say) => {
-      working.current = true;
+  const act = async (work: (say: Say) => Promise<void>, changesVault = false) => {
+    if (working.current) return;
+    working.current = true;
+    await action.run(async (say) => {
       try {
+        await reading.current;
         await work(say);
+        if (!changesVault) await refresh();
       } finally {
+        if (changesVault) {
+          // A vault can be allocated before its registration fails. Reload the selected vault
+          // before letting the user sign against any vault shown on the previous screen.
+          setSnap(undefined);
+          await refresh();
+        }
         working.current = false;
       }
-      await refresh();
     });
+  };
 
-  if (!snap)
-    return loadError ? (
-      <>
-        <h1>Couldn't open your vault</h1>
-        <p className="error">{loadError}</p>
-        <button className="primary" onClick={refresh}>
-          Try again
-        </button>
-      </>
-    ) : (
-      <>
-        <h1>Opening your vault…</h1>
-        <p className="hint" role="status">
-          <span className="pulse" aria-hidden /> {loadHint || "Checking your Ledger…"}
-        </p>
-      </>
-    );
+  const createVault = (newVault = false) =>
+    act((say) => backend.createVault(say, newVault ? { newVault: true } : undefined), true);
+  const busy = action.busy;
+  const vault = snap?.vault;
+  const vaultPicker = (vaultIndices.length > 1 || (!snap && vaultIndices.length > 0)) && (
+    <div className="vault-picker">
+      <label htmlFor="active-vault">Ledger vault</label>
+      <select
+        id="active-vault"
+        value={vault?.v ?? ""}
+        disabled={busy}
+        onChange={(event) => {
+          const index = Number(event.currentTarget.value);
+          void act(async () => backend.selectVault(index), true);
+        }}
+      >
+        {!vault && <option value="" disabled>Choose a vault</option>}
+        {vaultIndices.map((index) => (
+          <option key={index} value={index}>Vault #{index}</option>
+        ))}
+      </select>
+    </div>
+  );
 
   // A Ledger prompt from a background check, or a failed check, shows under the screen.
-  const feedback = <Feedback hint={action.hint || loadHint} error={action.error || (loadError && `Couldn't check for updates: ${loadError}`)} />;
-  const busy = action.busy;
-  const { vault } = snap;
+  const feedback = (
+    <>
+      <Feedback hint={action.hint || loadHint} error={action.error} />
+      {loadError && <p className="error" role="alert">Couldn't check for updates: {loadError}</p>}
+    </>
+  );
+  if (!snap)
+    return (
+      <>
+        {vaultPicker}
+        <h1>{loadError ? "Couldn't open your vault" : "Opening your vault…"}</h1>
+        {feedback}
+        {loadError ? (
+          <button className="secondary" disabled={busy} onClick={refresh}>Try again</button>
+        ) : !action.hint && !loadHint && (
+          <Feedback hint="Checking your Ledger…" error="" />
+        )}
+      </>
+    );
 
   if (!vault)
     return (
       <>
         <h1>Create your vault</h1>
         <p>Your vault keeps your bitcoin safe, even from future quantum computers. Only your Ledger can open it.</p>
-        <button className="primary" disabled={busy} onClick={() => act((say) => backend.createVault(say))}>
+        <button className="primary" disabled={busy} onClick={() => createVault()}>
           {busy ? "Waiting for your Ledger…" : "Create my vault"}
         </button>
         {feedback}
@@ -271,16 +306,24 @@ function Vault({ backend }: { backend: Backend }) {
       </>
     );
 
-  return <VaultStepScreen vault={vault} backend={backend} busy={busy} act={act} feedback={feedback} />;
+  return (
+    <>
+      {vaultPicker}
+      <VaultStepScreen key={vault.v} vault={vault} backend={backend} busy={busy} act={act} createVault={createVault} feedback={feedback} />
+    </>
+  );
 }
 
-function VaultStepScreen(props: {
+type VaultScreenProps = {
   vault: VaultView;
   backend: Backend;
   busy: boolean;
   act: (work: (say: Say) => Promise<void>) => Promise<void>;
+  createVault: (newVault?: boolean) => Promise<void>;
   feedback: ReactNode;
-}) {
+};
+
+function VaultStepScreen(props: VaultScreenProps) {
   const { vault, backend, busy, act, feedback } = props;
   const [refunding, setRefunding] = useState(false);
   // Never while a deposit is on its way: sending its inputs back would cancel it.
@@ -376,18 +419,45 @@ function Refund(props: { sats: bigint; busy: boolean; onSubmit: (destination: st
   );
 }
 
-function StepScreen(props: {
-  vault: VaultView;
-  backend: Backend;
-  busy: boolean;
-  act: (work: (say: Say) => Promise<void>) => Promise<void>;
-  feedback: ReactNode;
-}) {
-  const { vault, backend, busy, act, feedback } = props;
+function StepScreen(props: VaultScreenProps) {
+  const { vault, backend, busy, act, createVault, feedback } = props;
   const amount = vault.vaultSats ?? vault.waitingSats;
   const reference = vault.reference && <p className="small meta">Reference: {vault.reference}</p>;
   switch (vault.step) {
     case "awaiting-bitcoin":
+      if (vault.waitingSats > 0n || vault.refundTxid)
+        return (
+          <>
+            {vault.waitingSats > 0n ? (
+              <>
+                <h1>Bitcoin is waiting at your deposit address</h1>
+                <p className="amount">{btc(vault.waitingSats)}</p>
+                {vault.detail && <p>{vault.detail}</p>}
+              </>
+            ) : (
+              <>
+                <h1>Your refund is on its way</h1>
+                <p>Track the refund below or create a fresh vault for your next deposit.</p>
+              </>
+            )}
+            <button className="primary" disabled={busy} onClick={() => createVault(true)}>
+              Create a new vault
+            </button>
+            {feedback}
+            <p className="small meta">Vault #{vault.v} · fingerprint {vault.fingerprint}</p>
+          </>
+        );
+      if (vault.registrationPending)
+        return (
+          <>
+            <h1>Finish setting up vault #{vault.v}</h1>
+            <p>Register this vault with QSB before funding it.</p>
+            <button className="primary" disabled={busy} onClick={() => createVault()}>
+              Finish vault setup
+            </button>
+            {feedback}
+          </>
+        );
       return (
         <>
           <h1>Send bitcoin to your vault's deposit address</h1>
@@ -396,11 +466,6 @@ function StepScreen(props: {
             {vault.minimumSats !== undefined ? <> (at least {btc(vault.minimumSats)})</> : null}:
           </p>
           <Mono copy>{vault.depositAddress}</Mono>
-          {vault.detail && vault.waitingSats > 0n && (
-            <p className="error">
-              {btc(vault.waitingSats)} has arrived. {vault.detail}
-            </p>
-          )}
           <button className="secondary" disabled={busy} onClick={() => act((say) => backend.showDepositAddress(say))}>
             {busy ? "Compare it with your Ledger's screen…" : "Check this address on my Ledger"}
           </button>
@@ -419,9 +484,14 @@ function StepScreen(props: {
           <p className="amount">{btc(vault.waitingSats)}</p>
           <p>It's waiting at your deposit address. Move it into your vault to protect it.</p>
           {vault.detail && <p className="error">{vault.detail}</p>}
-          <button className="primary" disabled={busy} onClick={() => act((say) => backend.deposit(say))}>
-            {busy ? "Waiting for your Ledger…" : "Move it into your vault"}
-          </button>
+          <div className="vault-actions">
+            <button className="primary" disabled={busy} onClick={() => act((say) => backend.deposit(say))}>
+              Move it into your vault
+            </button>
+            <button className="secondary" disabled={busy} onClick={() => createVault(true)}>
+              Create a new vault
+            </button>
+          </div>
           {feedback}
           <p className="small">You'll confirm the amount on your Ledger. A vault takes one deposit.</p>
         </>
@@ -583,7 +653,7 @@ function StepScreen(props: {
           {vault.destination && <Mono>{vault.destination}</Mono>}
           {vault.txid && <TxLink txid={vault.txid} />}
           <p>This vault is finished. To protect more bitcoin, create a new one.</p>
-          <button className="primary" disabled={busy} onClick={() => act((say) => backend.createVault(say))}>
+          <button className="primary" disabled={busy} onClick={() => createVault()}>
             {busy ? "Waiting for your Ledger…" : "Create a new vault"}
           </button>
           {feedback}

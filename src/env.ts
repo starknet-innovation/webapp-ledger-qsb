@@ -20,10 +20,7 @@ export const config = {
   install: (import.meta.env.VITE_LEDGER_INSTALL || (import.meta.env.VITE_LEDGER_PROVIDER ? "catalog" : "sideload")) as
     | "catalog"
     | "sideload",
-  /**
-   * The real vault flow (create, deposit, withdraw) with a Ledger. Off unless VITE_VAULT_FLOW=on:
-   * until a one-input PQB withdrawal has been solved and spent on mainnet, a deposit may not come back.
-   */
+  /** Enables Ledger vault creation, deposits and withdrawals. The Pages build sets VITE_VAULT_FLOW=on. */
   vaultFlow: import.meta.env.VITE_VAULT_FLOW === "on",
   /**
    * Where a refund from a deposit address is broadcast (POST, the raw transaction as hex text). The

@@ -140,6 +140,7 @@ export function openSession(sdk: DeviceManagementKit, sessionId: string, options
             if (typeof value.progress === "number") progress?.(value.progress);
           } else if (state.status === DeviceActionStatus.Completed) resolve();
           else if (state.status === DeviceActionStatus.Error) reject(state.error);
+          else if (state.status === DeviceActionStatus.Stopped) reject(new Plain("The Ledger action stopped. Try again."));
         },
         error: reject,
       });
@@ -169,7 +170,7 @@ export function openSession(sdk: DeviceManagementKit, sessionId: string, options
       return await work(app);
     } catch (error) {
       if (error instanceof PqbStatusError && error.statusWord === SW_UNKNOWN_INS)
-        throw new Plain("The app on your Ledger is out of date. Install it again from this page.");
+        throw new Plain("This QSB app version doesn't support this action. Contact QSB support before updating. An update erases the app's vault records.");
       if (error instanceof PqbStatusError && error.statusWord === SW_DENY)
         throw new Plain("You declined on your Ledger. Try again when you're ready.");
       throw error;
@@ -211,8 +212,14 @@ export function openSession(sdk: DeviceManagementKit, sessionId: string, options
         await run(new OpenAppDeviceAction({ input: { appName: options.appName, unlockTimeout: 120_000 } }) as Action, say);
         return true;
       } catch (error) {
-        if (/locked/i.test(text(error))) throw new Plain("Your Ledger is locked. Unlock it and try again.");
-        return false;
+        // The dashboard's OpenApp command explicitly reports an unknown app name.
+        const openError = error as { _tag?: unknown; errorCode?: unknown } | undefined;
+        if (openError?._tag === "OpenAppCommandError" && openError.errorCode === "6807") return false;
+        const reason = text(error);
+        if (/\blocked\b|DeviceLocked/i.test(reason)) throw new Plain("Your Ledger is locked. Unlock it and try again.", { cause: error });
+        if (openError?.errorCode === "5501" || openError?.errorCode === "6985" || /refus|denied|reject/i.test(reason))
+          throw new Plain("Opening the QSB app was declined. Try again when you're ready.", { cause: error });
+        throw new Plain("Couldn't open the QSB app. Check your Ledger connection and try again.", { cause: error });
       }
     },
     async install(progress, say) {
@@ -251,8 +258,8 @@ export function openSession(sdk: DeviceManagementKit, sessionId: string, options
           signIn = error.statusWord !== SW_UNKNOWN_INS;
         }
         return { version, profile, vaults: state.records, signIn };
-      } catch {
-        throw new Plain("The app on your Ledger is out of date. Install it again from this page.");
+      } catch (error) {
+        throw new Plain("Couldn't read the QSB app. Keep it open on your Ledger and try again.", { cause: error });
       }
     },
     async depositAddress(v) {

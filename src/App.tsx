@@ -176,10 +176,7 @@ export function App() {
                 ? "This Ledger has no vault yet."
                 : `This Ledger holds ${status.vaults} vault${status.vaults === 1 ? "" : "s"}.`}
             </p>
-            <p className="note">
-              You can't deposit or withdraw from this page yet. That part is still being built. Don't send bitcoin to
-              a vault from here.
-            </p>
+            <p className="note">Vault creation, deposits and withdrawals are disabled in this build.</p>
             <p className="small">Nothing on your Ledger changed apart from the new app.</p>
           </>
         )}

@@ -34,9 +34,11 @@ Settings are in [.env.example](.env.example). WebHID needs Chrome, Edge or Brave
 ## Publish
 
 Every push to `main` builds and publishes to GitHub Pages
-([workflow](.github/workflows/pages.yml)). The published site talks to the QSB service at
-[https://qsbvault.app](https://qsbvault.app). The build takes `VITE_LEDGER_PROVIDER`,
-`VITE_LEDGER_INSTALL` and `VITE_LEDGER_APP_NAME` from the repository's Actions variables.
+([workflow](.github/workflows/pages.yml)). The Pages build sets `VITE_VAULT_FLOW=on` and uses the
+QSB service at [qsbvault.app](https://qsbvault.app) for Ledger vault creation, deposits and
+withdrawals. Set `VITE_VAULT_FLOW=on` for the same flow in a local build. The Pages build takes
+`VITE_LEDGER_PROVIDER`, `VITE_LEDGER_INSTALL` and `VITE_LEDGER_APP_NAME` from the repository's
+Actions variables.
 
 ## Installing the QSB app
 
@@ -123,11 +125,18 @@ the whole flow in `?demo`. On a physical Nano S Plus (18 November 2026), the pub
 site connected, sideloaded PQB 0.2.0 (app-qsb `59538d9`), opened it and read its status. Stax,
 Flex and Apex P have only run on Speculos.
 
-With a real Ledger the site connects, installs the app, opens it and reads its version and vault
-count. **The vault flow (create, deposit, withdraw) is built but off** unless the site is built with
-`VITE_VAULT_FLOW=on`. [Fireblocks confirmed a one-input PQB spend on mainnet](https://github.com/fireblocks-labs/pqb#on-mainnet).
-A mainnet round trip through this Ledger webapp and qsbvault.app still needs verification.
-`?demo` walks through every screen.
+### Mainnet Ledger pilot
+
+On 4–5 December 2026, a private build of this webapp completed one PQB v1 vault round trip
+through qsbvault.app using a physical Nano S Plus running QSB 0.3.0
+([app-qsb `1d1fa42`](https://github.com/starknet-innovation/app-qsb/commit/1d1fa425a2e0672eb97c5f38e247fafd9eed8162)).
+
+| Step | Bitcoin mainnet result |
+| --- | --- |
+| [Deposit sweep](https://mempool.space/tx/e4556b068928d0d7b590dce500fbad358711e9ddc80dacd00161d97343a9d5f4) | Block 978,800. The sweep moved 100,000 sats from the deposit address into a 61,712-sat vault output after fees. |
+| [Withdrawal](https://mempool.space/tx/5bea4bf97d1d74751296852434e7f3fda441c2f7a383da9a5928f59ff5d5efc9) | Block 978,882. The one-input withdrawal spent that output and paid 54,980 sats to the Ledger-approved destination after fees. |
+
+After confirmation, qsbvault.app recorded the vault as spent and the webapp showed **Withdrawal complete**.
 
 ## The vault flow
 

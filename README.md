@@ -151,6 +151,24 @@ Once QSB reports confirmed bitcoin at the deposit address, the page hides that a
 create a new vault and return to the existing one using the Ledger vault picker to move or refund
 its bitcoin when eligible.
 
+If a sweep's submission is unconfirmed, use **Retry sending deposit**. It resends the already
+signed transaction from browser storage or, for a submitted deposit, the copy held by QSB.
+Before starting a withdrawal search, review the destination, exact miner fee and payout. The
+Ledger still shows the transaction for final approval after the search.
+
+### Recovering a registered vault
+
+On a Ledger restored with the original wallet backup, choose **Recover an existing vault** and
+enter the vault number. The webapp derives the vault script on the Ledger, verifies it against the
+QSB registration, and checks the confirmed, unspent Bitcoin output before starting a new withdrawal
+or asking the Ledger to authorize one. A withdrawal already recorded by QSB can be followed or
+continued with its exact intent.
+
+Recovery uses the firmware's emergency withdrawal path. Keep one active copy and only continue
+if you can attest that you have never approved a withdrawal for this vault outside this QSB service.
+This flow requires a known index and an existing QSB registration. A recovered vault allows
+withdrawals and eligible refunds of existing bitcoin. It does not accept a new sweep.
+
 | Step | On the Ledger | With the QSB service (SDK) |
 | --- | --- | --- |
 | Create | ALLOCATE (the first time, it asks whether this seed held vaults before), then allow exporting the menu points | Sign in as the vault's deposit address (SIGN_IN), then `vaults.create` with the vault's public descriptor |
@@ -204,10 +222,9 @@ Also open:
 - **An app update erases the app's records on the Ledger.** After that the device has no history
   for the seed and only its emergency withdrawal path remains. Reinstalling from this page is an
   app update.
-- **Custody conformance needs a host this site doesn't have.** Since `59538d9` app-qsb claims only
-  derivation compatibility with the BIP draft 0.2.0; the rest (vault directory and journal, chain
-  checks before allocating and withdrawing, restoration) is the host's job, and no client
-  implements it yet.
+- **The emergency path is outside the BIP's custody conformance.** It uses the attestation
+  and QSB's saved job history. The site does not implement a portable BIP vault directory or
+  discover vault indices automatically.
 - **The QSB service's CORS** at https://qsbvault.app allows the Pages origin
   (`https://starknet-innovation.github.io`), checked 3 December 2026. Sign-in sends `content-type`
   and, once signed in, `X-Qsb-Authorization`, which that host's preflight allows.

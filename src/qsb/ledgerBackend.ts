@@ -35,7 +35,7 @@ import { Address, NETWORK, OutScript, RawTx, SigHash, Transaction, p2pkh, p2wpkh
 import { Plain, PqbStatusError, type Device, type PqbApp, type Say } from "../ledger/session";
 import { fingerprint, SCRIPT_LEN } from "../vendor/pqb-ledger/pqb";
 import type { VaultRecord } from "../vendor/pqb-ledger/pqb";
-import type { Backend, Snapshot, VaultStep, VaultView } from "./backend";
+import { RECOVERY_ATTESTATION, type Backend, type Snapshot, type VaultStep, type VaultView, type WithdrawalQuote } from "./backend";
 import { authorizeOnDevice, descriptorFor, readDeviceVault, type DeviceVault } from "./deviceVault";
 
 const HINT = {
@@ -372,7 +372,7 @@ export function vaultStep(input: StepInput): { step: VaultStep; detail?: string;
   }
   if (vault?.status === "spent") return { step: "sent" };
   if (!vault || vault.status === "unfunded") {
-    if (input.pendingDeposit) return { step: "depositing" };
+    if (input.pendingDeposit) return { step: "deposit-retry" };
     const rejected =
       input.depositRejected !== undefined
         ? `Your last deposit wasn't accepted${input.depositRejected ? ` (${input.depositRejected})` : ""}. Nothing left the deposit address. Try again.`
@@ -421,6 +421,13 @@ export type Manifest = {
   solverReleaseId?: string;
 };
 
+function matchesWithdrawalQuote(review: ReviewedWithdrawal, manifest: Manifest): boolean {
+  const { quote } = review;
+  return manifest.vaultId === review.vaultId && samePoint(manifest.funding, review.funding) &&
+    !manifest.helper && manifest.destination === quote.destination && manifest.outputScript === review.outputScript &&
+    BigInt(manifest.fee) === quote.feeSats && BigInt(manifest.outputValue) === quote.payoutSats;
+}
+
 /** The SDK's journal key for a vault's intent: `qsb-intent:${NETWORK_ID}:${scriptHash}`; QSB is mainnet only. */
 export const intentKey = (scriptHash: string) => `qsb-intent:mainnet:${scriptHash}`;
 
@@ -452,6 +459,32 @@ export function recordFunding(record: Pick<VaultRecord, "funding">): Point | und
   return f ? { txid: hex.encode(Uint8Array.from(f.txid).reverse()), vout: f.vout, value: f.value.toString() } : undefined;
 }
 
+/** Check the exact output against Bitcoin before starting or authorizing emergency withdrawal. */
+export async function verifyRecoveryFunding(fetcher: typeof fetch, script: string, funding: Point): Promise<void> {
+  const unknown = () => new Plain("Couldn't verify the recovered vault's funding on Bitcoin. Try again before withdrawing.");
+  if (!/^[a-f0-9]{64}$/i.test(funding.txid) || !Number.isSafeInteger(funding.vout) || funding.vout < 0) throw unknown();
+  const url = `https://mempool.space/api/tx/${funding.txid}`;
+  const read = async (path: string) => {
+    const response = await fetcher(path, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+    if (!response.ok) throw unknown();
+    return response.json();
+  };
+  let transaction: { txid?: string; status?: { confirmed?: boolean }; vout?: { scriptpubkey: string; value: number }[] };
+  let spend: { spent?: boolean };
+  try {
+    [transaction, spend] = await Promise.all([read(url), read(`${url}/outspend/${funding.vout}`)]);
+  } catch {
+    throw unknown();
+  }
+  const output = transaction?.vout?.[funding.vout];
+  if (transaction?.txid !== funding.txid.toLowerCase() || transaction.status?.confirmed !== true ||
+      output?.scriptpubkey !== script || !Number.isSafeInteger(output.value) || BigInt(output.value) !== BigInt(funding.value))
+    throw unknown();
+  if (spend?.spent === true)
+    throw new Plain("Bitcoin already shows a spend of this vault output. Check your existing withdrawal before continuing.");
+  if (spend?.spent !== false) throw unknown();
+}
+
 const samePoint = (a: Point, b: Point) => a.txid.toLowerCase() === b.txid.toLowerCase() && a.vout === b.vout && BigInt(a.value) === BigInt(b.value);
 
 /** True when the Ledger recorded a deposit for this vault and QSB's is a different one. */
@@ -466,9 +499,10 @@ export function fundingDiffers(record: Pick<VaultRecord, "funding">, funding: Po
  * match the Ledger's record (allocated, or exposed with that same deposit).
  */
 export function reclaimProblem(
-  record: Pick<VaultRecord, "state" | "funding">,
+  record: Pick<DeviceRecord, "state" | "funding">,
   vault: { id: string; funding?: Point },
   job: { id: string; manifest: Manifest; manifestHash: string },
+  recovered = false,
 ): string | undefined {
   const blocked = (why: string) => `This withdrawal was started in another browser, and ${why} So this page won't ask your Ledger to approve it. ${SAFE} ${OPERATOR}`;
   const m = job.manifest;
@@ -477,6 +511,8 @@ export function reclaimProblem(
   if (m.vaultId !== vault.id || m.idempotencyKey !== job.id) return blocked("it belongs to another vault.");
   if (!vault.funding || !samePoint(m.funding, vault.funding)) return blocked("it doesn't spend this vault's deposit.");
   const recorded = recordFunding(record);
+  if (recovered && record.state === "no-history" && !recorded && !m.helper) return undefined;
+  if (recovered && record.state === "unknown" && recorded && samePoint(recorded, m.funding) && !m.helper) return undefined;
   if (record.state === "allocated" && (!recorded || samePoint(recorded, m.funding))) return undefined;
   if (record.state === "exposed" && recorded && samePoint(recorded, m.funding)) return undefined;
   return blocked("your Ledger's record of this vault doesn't match it.");
@@ -666,11 +702,17 @@ type PublicVault = Parameters<ExternalCustody["confirmVault"]>[0];
 export type QsbClientLike = Pick<QsbClient, "utxos" | "rates" | "vaults" | "deposits" | "withdrawals">;
 type Job = Awaited<ReturnType<QsbClient["withdrawals"]["list"]>>[number];
 
+type DeviceRecord = Pick<VaultRecord, "v" | "root" | "scriptHash" | "funding"> & {
+  state: VaultRecord["state"] | "no-history";
+};
+
+const emergencyRecord = (record: DeviceRecord) => record.state === "no-history" || record.state === "unknown";
+
 /** Vault v as this page knows it. */
 type Current = {
   v: number;
   /** The Ledger's record of the vault, as last read. */
-  record: VaultRecord;
+  record: DeviceRecord;
   fingerprint: string;
   scriptHash: string;
   address: string;
@@ -680,6 +722,18 @@ type Current = {
   deviceVault?: DeviceVault;
   /** The service's vault: undefined until looked up, null when the service doesn't have it. */
   serviceVault?: PublicVault | null;
+  /** The service has the signed bytes for an unconfirmed deposit. */
+  canResendDeposit?: boolean;
+};
+
+type ReviewedWithdrawal = {
+  quote: WithdrawalQuote;
+  vaultId: string;
+  scriptHash: string;
+  funding: Point;
+  outputScript: string;
+  rate: bigint;
+  saved?: string;
 };
 
 export type LedgerBackendOptions = {
@@ -716,6 +770,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   let say: Say = () => {};
   let selectedIndex: number | undefined;
   let allocationAfter: number | undefined;
+  let recovery: { walletId: string; record: DeviceRecord } | undefined;
   const currentSay = () => say;
   const now = options.now ?? Date.now;
   const journal = localJournal(options.storage, options.persist);
@@ -728,8 +783,8 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   const signed = new Map<string, SignedWithdrawal>();
   /** What QSB last said about a submitted withdrawal, by job. */
   const observed = new Map<string, { at: number; status?: string; alert?: unknown }>();
-  /** Vaults whose pending deposit this page already resent on its own (once per session). */
-  const resent = new Set<string>();
+  let reviewed: ReviewedWithdrawal | undefined;
+  let starting: ReviewedWithdrawal | undefined;
   /** The miner's refusal of a vault's last deposit, by vault, until a deposit goes through. */
   const rejected = new Map<string, string>();
   const makeClient = options.client ?? ((o: QsbClientOptions) => new QsbClient(o));
@@ -819,7 +874,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   });
 
   /** The client for vault `record.v`, whose wallet is its deposit address. */
-  const open = async (app: PqbApp, record: VaultRecord): Promise<Current> => {
+  const open = async (app: PqbApp, record: DeviceRecord): Promise<Current> => {
     const { v } = record;
     const cached = known.get(v);
     if (cached && cached.scriptHash === hex.encode(record.scriptHash)) {
@@ -841,7 +896,14 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
       baseUrl: await origin(),
       signer,
       custody: custody(c),
-      authorizations: journal,
+      authorizations: {
+        get: (key) => journal.get(key),
+        async claim(key, value) {
+          if (starting && key === intentKey(starting.scriptHash) && !matchesWithdrawalQuote(starting, JSON.parse(value)))
+            throw new Plain("The withdrawal changed after review. Get a new quote before starting it.");
+          await journal.claim(key, value);
+        },
+      },
       credentials: credentials(v, deposit.address),
       pendingDeposits: pending,
       fetch: fetcher,
@@ -852,12 +914,38 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
 
   const discover = () =>
     device.use(HINT.read, currentSay(), async (app) => {
-      const records = (await app.getRecords()).filter((r) => r.state !== "retired").sort((a, b) => b.v - a.v);
-      const record = selectedIndex === undefined ? records[0] : records.find((r) => r.v === selectedIndex);
+      const state = await app.getState();
+      if (recovery && hex.encode(state.walletId) !== recovery.walletId) {
+        recovery = undefined;
+        selectedIndex = undefined;
+        known.clear();
+        sessions.clear();
+        reviewed = undefined;
+      }
+      const records: DeviceRecord[] = await app.getRecords();
+      const available = records.filter((r) => r.state !== "retired" && (!emergencyRecord(r) || isRecovered(r)));
+      const restored = recovery?.record;
+      if (restored && !records.some((r) => r.v === restored.v)) available.push(restored);
+      available.sort((a, b) => b.v - a.v);
+      const record = selectedIndex === undefined ? available[0] : available.find((r) => r.v === selectedIndex);
       if (!record && selectedIndex !== undefined)
         throw new Plain(`Vault #${selectedIndex} is no longer available on this Ledger. Reconnect to load its vaults.`);
-      return { current: record ? await open(app, record) : null, vaultIndices: records.map((r) => r.v) };
+      return {
+        current: record ? await open(app, record) : null,
+        vaultIndices: available.map((r) => r.v),
+        canRecover: state.namespace !== 1 || records.some(emergencyRecord),
+      };
     });
+
+  const isRecovered = (record: DeviceRecord) => !!recovery && emergencyRecord(record) &&
+    recovery.record.v === record.v && hex.encode(recovery.record.scriptHash) === hex.encode(record.scriptHash);
+
+  const checkRecoveryFunding = async (c: Current, vault: PublicVault) => {
+    if (!emergencyRecord(c.record)) return;
+    if (!isRecovered(c.record) || !vault.funding)
+      throw new Plain("Recover this vault before asking your Ledger to withdraw.");
+    await verifyRecoveryFunding(fetcher, vault.scriptHex, vault.funding);
+  };
 
   /** Runs `work` with c's client, signing in again once if the session expired. */
   const withClient = async <T>(c: Current, work: (client: QsbClientLike) => Promise<T>): Promise<T> => {
@@ -871,8 +959,9 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   };
 
   const serviceVault = async (c: Current) => {
-    const { vaults } = await withClient(c, (q) => q.vaults.list());
+    const { vaults, resendable } = await withClient(c, (q) => q.vaults.list());
     c.serviceVault = vaults.find((x) => x.config === "PQB" && x.scriptHash === c.scriptHash) ?? null;
+    c.canResendDeposit = !!c.serviceVault && !!resendable?.includes(c.serviceVault.id);
     return c.serviceVault;
   };
 
@@ -892,6 +981,29 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
     (await withClient(c, (q) => q.withdrawals.list()))
       .filter((j) => j.vaultId === vaultId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+
+  const withdrawalTarget = async () => {
+    const c = await needCurrent();
+    const vault = await serviceVault(c);
+    if (!vault || vault.status !== "confirmed" || !vault.funding) throw new Plain("The vault isn't ready to withdraw from yet.");
+    assertFunding(c, vault);
+    await checkRecoveryFunding(c, vault);
+    const job = await newestJob(c, vault.id);
+    if (job?.status === "failed") throw new Plain(jobFailure(job.error));
+    if (job) throw new Plain("A withdrawal from this vault has already started.");
+    if (c.record.state === "unknown")
+      throw new Plain("This Ledger already approved an emergency withdrawal. Contact QSB support with the original withdrawal before starting any search.");
+    return { c, vault, funding: vault.funding };
+  };
+
+  const resendDeposit = async (c: Current, vaultId: string) => {
+    const answer = await withClient(c, (q) => q.deposits.resubmit(vaultId));
+    if (answer.submission === "rejected") {
+      rejected.set(vaultId, answer.reason ?? "");
+      throw new Plain(`The miner didn't accept the deposit${answer.reason ? `: ${answer.reason}` : "."}`);
+    }
+    rejected.delete(vaultId);
+  };
 
   /** This browser's saved intent for the vault, or undefined (also when storage can't be read). */
   const savedIntent = async (vault: PublicVault) => {
@@ -918,13 +1030,16 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   const ensureIntent = async (c: Current, vault: PublicVault, job: Job) => {
     const value = canonicalIntent(job.manifest as Manifest);
     const saved = await journal.get(intentKey(vault.scriptHash));
+    const recovered = isRecovered(c.record);
+    if (recovered || saved === undefined) {
+      const problem = reclaimProblem(c.record, vault, job as Parameters<typeof reclaimProblem>[2], recovered);
+      if (problem) throw new Plain(problem);
+    }
     if (saved !== undefined) {
       if (saved !== value)
         throw new Plain(`This browser has a different withdrawal saved for this vault than the one QSB has. Nothing was signed. ${OPERATOR}`);
       return;
     }
-    const problem = reclaimProblem(c.record, vault, job as Parameters<typeof reclaimProblem>[2]);
-    if (problem) throw new Plain(problem);
     await journal.claim(intentKey(vault.scriptHash), value);
   };
 
@@ -1022,8 +1137,8 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
 
     snapshot: (s) =>
       serial(s, "Couldn't read your vault. Try again in a moment.", async (): Promise<Snapshot> => {
-        const { current: c, vaultIndices } = await discover();
-        if (!c) return { vault: null, vaultIndices };
+        const { current: c, vaultIndices, canRecover } = await discover();
+        if (!c) return { vault: null, vaultIndices, canRecover };
         selectedIndex ??= c.v;
         // Both may need a sign-in: they share one (see credentials).
         const [allUtxos, vault] = await Promise.all([withClient(c, (q) => q.utxos()), serviceVault(c)]);
@@ -1032,21 +1147,10 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         const waitingSats = utxos.reduce((sum, u) => sum + BigInt(u.value), 0n);
         const sweepable = byValue(utxos).slice(0, MAX_SWEEP_INPUTS);
         const sweepableSats = sweepable.reduce((sum, u) => sum + BigInt(u.value), 0n);
-        let waiting = vault ? await pending.get(vault.id) : undefined;
-        if (vault && waiting && vault.status === "unfunded" && !resent.has(vault.id)) {
-          // A signed deposit whose sending wasn't confirmed: resend the same bytes (no Ledger
-          // needed), once per session; after that the user's "Move it" button resends it.
-          resent.add(vault.id);
-          const answer = await withClient(c, (q) => q.deposits.resubmit(vault.id)).catch(() => undefined);
-          if (answer) {
-            c.serviceVault = answer.vault;
-            if (answer.submission === "rejected") rejected.set(vault.id, answer.reason ?? "");
-            waiting = await pending.get(vault.id);
-          }
-        }
+        const waiting = vault ? await pending.get(vault.id) : undefined;
         // QSB records a deposit as confirmed only when asked for its funding status; the vault
         // list alone stays "submitted" after the deposit is mined.
-        if (c.serviceVault?.status === "submitted") {
+        if (c.serviceVault?.status === "submitted" || (c.serviceVault?.status === "unfunded" && waiting)) {
           const id = c.serviceVault.id;
           const answer = await withClient(c, (q) => q.deposits.status(id)).catch(() => undefined);
           if (answer) c.serviceVault = answer.vault;
@@ -1054,14 +1158,15 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         const current = c.serviceVault ?? null;
         const funded = !!current && current.status !== "unfunded";
         const job = funded ? await newestJob(c, current.id) : undefined;
-        const needRates = !funded || job?.status === "awaiting_authorization" || utxos.length > 0;
+        const depositInFlight = current?.status === "submitted" || (!funded && !!waiting);
+        const needRates = !depositInFlight && (!funded || job?.status === "awaiting_authorization" || utxos.length > 0);
         const rates = needRates ? await withClient(c, (q) => q.rates()) : undefined;
         const minimumSats =
           !funded && rates ? minimumDeposit(current ? current.scriptHex.length / 2 : SCRIPT_LEN, minerRate(rates), sweepable.length) : undefined;
         const intent = funded && current ? await savedIntent(current) : undefined;
         const fromElsewhere = !!job && intent === undefined;
         const submission = job && (job.status === "submitted" || job.status === "confirmed") ? await observe(c, job) : undefined;
-        const { step, detail, canResume } = vaultStep({
+        const viewState = vaultStep({
           vault: current,
           pendingDeposit: !!waiting,
           waitingSats,
@@ -1074,17 +1179,22 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           feeTooLow: job?.status === "awaiting_authorization" && !!rates && intentRate(job.manifest) < minerFloor(rates),
           reclaimProblem:
             job?.status === "awaiting_authorization" && current && fromElsewhere
-              ? reclaimProblem(c.record, current, job as Parameters<typeof reclaimProblem>[2])
+              ? reclaimProblem(c.record, current, job as Parameters<typeof reclaimProblem>[2], isRecovered(c.record))
               : undefined,
           submission,
         });
+        const recovered = isRecovered(c.record);
+        const { detail, canResume } = viewState;
+        const step = recovered && (viewState.step === "ready-to-deposit" || viewState.step === "awaiting-bitcoin")
+          ? "recovery-unfunded"
+          : viewState.step;
         const savedDestination = !job && intent !== undefined ? (JSON.parse(intent) as Manifest).destination : undefined;
         const withdrawn = (job?.status === "submitted" || job?.status === "confirmed") && job.txid;
         // After the deposit confirmed, anything at the deposit address arrived later or didn't fit the sweep.
         const leftoverSats = current && (current.status === "confirmed" || current.status === "spent") && waitingSats > 0n ? waitingSats : undefined;
         // While a deposit is pending, nothing is refundable: a refund would spend its inputs.
         const refundable =
-          step === "depositing" || !rates
+          step === "depositing" || step === "deposit-retry" || !rates
             ? []
             : refundableUtxos(utxos, [...(waiting ? spentBy(waiting.rawTxHex) : []), ...(job?.manifest.helper ? [job.manifest.helper] : [])]);
         const refundQuoted = refundable.length ? refundQuote(refundable.map((u) => BigInt(u.value)), LONGEST_REFUND_SCRIPT, minerRate(rates!)) : undefined;
@@ -1094,6 +1204,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           fingerprint: c.fingerprint,
           step,
           depositAddress: c.address,
+          ...(recovered ? { recovered: true } : {}),
           ...(current === null ? { registrationPending: true } : {}),
           waitingSats,
           ...(minimumSats !== undefined ? { minimumSats } : {}),
@@ -1105,15 +1216,50 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           ...(step === "ready-to-approve" && fromElsewhere ? { fromElsewhere: true } : {}),
           ...(leftoverSats !== undefined ? { leftoverSats } : {}),
           ...(refundableSats !== undefined ? { refundableSats } : {}),
+          ...(step === "deposit-retry" || (step === "depositing" && (waiting || c.canResendDeposit)) ? { canRetryDeposit: true } : {}),
           ...(refund?.broadcast ? { refundTxid: refund.txid } : {}),
           ...(job ? { reference: job.id } : current ? { reference: current.id } : {}),
         };
-        return { vault: view, vaultIndices };
+        return { vault: view, vaultIndices, canRecover };
+      }),
+
+    recoverVault: (index, attestation, s) =>
+      serial(s, "Couldn't recover the vault. Check the index and your Ledger connection.", async () => {
+        if (!Number.isInteger(index) || index < 0 || index >= 2 ** 31) throw new Plain("Enter a valid vault index.");
+        if (attestation.trim() !== RECOVERY_ATTESTATION) throw new Plain("Type the recovery statement to continue.");
+        const { walletId, current, script } = await device.use(HINT.read, s, async (app) => {
+          const info = await app.getVault(index);
+          if (info.status !== "no-history" && info.status !== "unknown")
+            throw new Plain("This Ledger doesn't report a lost record for that vault index. Use the existing vault picker if it appears there.");
+          const state = await app.getState();
+          let record: DeviceRecord = { v: index, state: "no-history", root: info.root, scriptHash: info.scriptHash, funding: null };
+          if (info.status === "unknown") {
+            const found = (await app.getRecords()).find((r) => r.v === index && r.state === "unknown");
+            if (!found || hex.encode(found.scriptHash) !== hex.encode(info.scriptHash))
+              throw new Plain("The Ledger's emergency vault record couldn't be verified.");
+            record = found;
+          }
+          const script = await app.getScript(index);
+          if (hex.encode(sha256(script)) !== hex.encode(info.scriptHash))
+            throw new Plain("The recovered script doesn't match the Ledger's vault fingerprint.");
+          return { walletId: hex.encode(state.walletId), current: await open(app, record), script: hex.encode(script) };
+        });
+        const vault = await serviceVault(current);
+        if (!vault || vault.scriptHex.toLowerCase() !== script)
+          throw new Plain("QSB has no registered vault matching this Ledger and index. Check the restored seed and vault index.");
+        assertFunding(current, vault);
+        // Existing submitted/spent withdrawals must remain viewable. An unspent check is repeated
+        // before any attempt to create a withdrawal or authorize a disclosure.
+        recovery = { walletId, record: current.record };
+        selectedIndex = index;
+        reviewed = undefined;
       }),
 
     createVault: (s, options) =>
       serial(s, "Couldn't start vault setup. Check that the Ledger is connected and the QSB app is open.", async () => {
         const { current: selected, vaultIndices } = await discover();
+        if (selected && emergencyRecord(selected.record))
+          throw new Plain("This vault was recovered for withdrawal or refunds only.");
         const latestIndex = vaultIndices[0] ?? -1;
         const setup = async (c: Current, retry: boolean) => {
           try {
@@ -1159,6 +1305,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
     showDepositAddress: (s) =>
       serial(s, "Couldn't show the address. Try again.", async () => {
         const c = await needCurrent();
+        if (emergencyRecord(c.record)) throw new Plain("A recovered vault can't take new deposits.");
         const shown = await device.use(HINT.address, s, (app) => app.getDepositAddress(c.v, true));
         if (shown.address !== c.address) throw new Plain("Your Ledger showed a different address. Don't use this one; reconnect and try again.");
       }),
@@ -1166,15 +1313,14 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
     deposit: (s) =>
       serial(s, "The deposit didn't go through. Try again in a moment.", async () => {
         const c = await needCurrent();
+        if (emergencyRecord(c.record)) throw new Plain("A recovered vault can't take new deposits.");
         const vault = (await serviceVault(c)) ?? (await register(c));
         const refused = (reason?: string) => {
           rejected.set(vault.id, reason ?? "");
           return new Plain(`The deposit wasn't accepted${reason ? `: ${reason}` : "."} Nothing left the deposit address. Try again.`);
         };
         if (await pending.get(vault.id)) {
-          const answer = await withClient(c, (q) => q.deposits.resubmit(vault.id));
-          if (answer.submission === "rejected") throw refused(answer.reason);
-          rejected.delete(vault.id);
+          await resendDeposit(c, vault.id);
           return;
         }
         if (vault.status !== "unfunded" || vault.funding) throw new Plain("This vault already has its deposit.");
@@ -1208,8 +1354,19 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         rejected.delete(vault.id);
       }),
 
-    withdraw: (destination, s) =>
-      serial(s, "The withdrawal didn't start. Try again in a moment.", async () => {
+    retryDeposit: (s) =>
+      serial(s, "QSB couldn't confirm the resend. Try again to resend the same transaction.", async () => {
+        const c = await needCurrent();
+        const vault = await serviceVault(c);
+        if (!vault || (vault.status !== "submitted" && vault.status !== "unfunded")) return;
+        if (!(await pending.get(vault.id)) && !c.canResendDeposit)
+          throw new Plain("There is no signed deposit to resend for this vault.");
+        await resendDeposit(c, vault.id);
+      }),
+
+    quoteWithdrawal: (destination, s) =>
+      serial(s, "Couldn't check the withdrawal fee. Try again in a moment.", async () => {
+        reviewed = undefined;
         const to = destination.trim();
         let script: Uint8Array;
         try {
@@ -1217,27 +1374,49 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         } catch {
           throw new Plain("That isn't a Bitcoin address. Check it and try again.");
         }
-        const c = await needCurrent();
-        const vault = await serviceVault(c);
-        if (!vault || vault.status !== "confirmed" || !vault.funding) throw new Plain("The vault isn't ready to withdraw from yet.");
-        assertFunding(c, vault);
-        const job = await newestJob(c, vault.id);
-        if (job?.status === "failed") throw new Plain(jobFailure(job.error));
-        if (job) throw new Plain("A withdrawal from this vault has already started.");
-        const rates = await c.client.rates();
+        const { c, vault, funding } = await withdrawalTarget();
+        const rates = await withClient(c, (q) => q.rates());
         const saved = await journal.get(intentKey(vault.scriptHash));
-        if (saved !== undefined) {
-          // This browser saved the intent but QSB has no withdrawal (its creation was cut off):
-          // the SDK resumes it only unchanged, with nothing but the vault.
-          const intent = JSON.parse(saved) as Manifest;
-          if (intent.destination !== to)
-            throw new Plain(`This vault is already set to withdraw to ${intent.destination}. Start that withdrawal instead.`);
-          if (intentRate(intent) < minerFloor(rates)) throw new Plain(FEES_TOO_HIGH);
-          await withClient(c, (q) => q.withdrawals.create({ vaultId: vault.id, costAccepted: true }));
-          return;
+        const manifest = saved === undefined ? undefined : JSON.parse(saved) as Manifest;
+        if (manifest && manifest.destination !== to)
+          throw new Plain(`This vault is already set to withdraw to ${manifest.destination}. Review that withdrawal instead.`);
+        const outputScript = hex.encode(script);
+        const value = BigInt(funding.value);
+        const rate = manifest ? intentRate(manifest) : withdrawalQuoteRate(minerRate(rates), value, script.length);
+        if (rate < minerFloor(rates)) throw new Plain(FEES_TOO_HIGH);
+        const feeSats = manifest ? BigInt(manifest.fee) : (BigInt(withdrawalVsizeFor(script.length)) * rate + 999n) / 1000n;
+        const payoutSats = value - feeSats;
+        const minimumPayout = manifest ? 1n : DUST;
+        if (payoutSats < minimumPayout)
+          throw new Plain("The current network fee leaves too little bitcoin to withdraw. Try again when fees are lower.");
+        const quote = Object.freeze({ destination: to, feeSats, payoutSats });
+        const review = { quote, vaultId: vault.id, scriptHash: vault.scriptHash, funding: { ...funding }, outputScript, rate, saved };
+        if (manifest && !matchesWithdrawalQuote(review, manifest))
+          throw new Plain("The saved withdrawal doesn't match this vault's deposit. Contact QSB support.");
+        reviewed = review;
+        return quote;
+      }),
+
+    withdraw: (quote, s) =>
+      serial(s, "The withdrawal didn't start. Check its status before trying again.", async () => {
+        const review = reviewed;
+        if (!review || review.quote !== quote) throw new Plain("Review the withdrawal fee and payout again before starting.");
+        reviewed = undefined;
+        const { c, vault, funding } = await withdrawalTarget();
+        if (vault.id !== review.vaultId || vault.scriptHash !== review.scriptHash || !samePoint(funding, review.funding))
+          throw new Plain("The vault changed. Get a new withdrawal quote.");
+        const saved = await journal.get(intentKey(vault.scriptHash));
+        if (saved !== review.saved) throw new Plain("The withdrawal changed. Review it again before starting.");
+        if (review.rate < minerFloor(await withClient(c, (q) => q.rates())))
+          throw new Plain("The minimum network fee rose. Get a new withdrawal quote.");
+        starting = review;
+        try {
+          await withClient(c, (q) => q.withdrawals.create(saved === undefined
+            ? { vaultId: vault.id, destination: quote.destination, feeRate: feeRateText(review.rate), costAccepted: true }
+            : { vaultId: vault.id, costAccepted: true }));
+        } finally {
+          starting = undefined;
         }
-        const rate = withdrawalQuoteRate(minerRate(rates), BigInt(vault.funding.value), script.length);
-        await withClient(c, (q) => q.withdrawals.create({ vaultId: vault.id, destination: to, feeRate: feeRateText(rate), costAccepted: true }));
       }),
 
     resumeWithdrawal: (s) =>
@@ -1261,6 +1440,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         if (!result) {
           if (job.status !== "awaiting_authorization") throw new Plain("The search isn't done yet.");
           assertFunding(c, vault);
+          await checkRecoveryFunding(c, vault);
           // The Ledger signs once, with no fee bump: don't ask it unless the fee can be sent now.
           if (intentRate(job.manifest) < minerFloor(await c.client.rates())) throw new Plain(FEES_TOO_HIGH);
           await ensureIntent(c, vault, job);

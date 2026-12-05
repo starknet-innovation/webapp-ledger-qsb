@@ -63,16 +63,14 @@ export function App() {
   const action = useAction();
   const [progress, setProgress] = useState<number>();
 
-  const openVault = async (d: Device, say: (hint: string) => void) => {
-    if (!(await d.openApp(say))) return setStep("install");
+  const showVault = async (d: Device) => {
     if (config.demo) setBackend(demoBackend());
     else {
       const current = await d.status();
       setStatus(current);
-      // An app from before sign-in reports the same version; replace it.
-      if (!current.signIn) return setStep("install");
-      // The real vault flow stays off until VITE_VAULT_FLOW=on; see `vaultFlow` in env.ts.
       if (config.vaultFlow) {
+        if (!current.signIn)
+          throw new Error("This QSB app version can't sign in. Contact QSB support before updating. An update erases the app's vault records.");
         const load = ledgerBackendModule["./qsb/ledgerBackend.ts"];
         if (!load) throw new Error("This build can't open vaults yet.");
         const { ledgerBackend } = await load();
@@ -86,18 +84,27 @@ export function App() {
     action.run(async (say) => {
       const d = config.demo ? demoDevice : await connectLedger();
       setDevice(d);
-      await openVault(d, say);
+      if (await d.openApp(say)) await showVault(d);
+      else setStep("install");
     });
 
   const install = () =>
     action.run(async (say) => {
-      setProgress(0);
+      if (!device) return;
       try {
-        await device!.install(setProgress, say);
+        // Check again before installing in case the device changed after the first check.
+        if (!(await device.openApp(say))) {
+          setProgress(0);
+          await device.install(setProgress, say);
+          if (!(await device.openApp(say))) throw new Error("The QSB app is still missing after installation. Reconnect your Ledger and try again.");
+        }
+        await showVault(device);
+      } catch (error) {
+        setStep("connect");
+        throw error;
       } finally {
         setProgress(undefined);
       }
-      await openVault(device!, say);
     });
 
   const current = STEPS.findIndex((s) => s.id === step);
@@ -137,14 +144,8 @@ export function App() {
 
         {step === "install" && (
           <>
-            <h1>{status ? "Update the QSB app on your Ledger" : "Add the QSB app to your Ledger"}</h1>
-            <p>It takes about a minute. Your other apps and your funds aren't touched.</p>
-            {status && status.vaults > 0 && (
-              <p className="error">
-                Updating erases the app's record of your {status.vaults} vault{status.vaults === 1 ? "" : "s"}. Withdraw
-                from them first, or ask for help before you update.
-              </p>
-            )}
+            <h1>Add the QSB app to your Ledger</h1>
+            <p>Installation takes about a minute.</p>
             {config.install === "sideload" && (
               <p className="note">
                 Your Ledger will say this app isn't verified by Ledger and ask you to allow it. That's expected: it is

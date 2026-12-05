@@ -42,6 +42,10 @@ Actions variables.
 
 ## Installing the QSB app
 
+The site offers installation only when the Ledger reports that the requested app is missing.
+If an installed version cannot access vaults here, contact QSB support before updating.
+Updating erases the app's vault records.
+
 The QSB Ledger app isn't in Ledger's catalog, so the Device Management Kit's `InstallAppDeviceAction`
 can't find it. The kit has no way to load an app from a file, so the site does it itself over the
 kit's raw APDU channel:
@@ -74,7 +78,8 @@ for each of Nano S Plus, Stax, Flex and Apex P. On each it runs the site's own d
 - on Nano S Plus, a sign-in approved on the device verifies with the verifier qsb-app's server uses
   (`bip322-js` 4.0.0, strict), and a declined one is reported as declined. The test approves by
   reading the screen and pressing buttons through Speculos's API; the touch models skip these two;
-- a missing app is reported as missing.
+- losing the Speculos session while opening another app is reported as an error. Unit tests cover
+  the dashboard response that confirms an app is missing.
 
 With `QSB_API` set it also signs in to that QSB service for real, on Nano S Plus (vault 0's deposit
 address gets a session; nothing else happens). Not run on publish. It needs Docker and

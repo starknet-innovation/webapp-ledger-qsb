@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base64 } from "@scure/base";
-import { NETWORK, Transaction, p2wpkh } from "@scure/btc-signer";
+import { Address, NETWORK, OutScript, Transaction, p2wpkh } from "@scure/btc-signer";
 
 process.env.QSB_NETWORK ??= "mainnet";
 const { feeRateText, localJournal, localPendingDeposits, minerRate, qsbFetch, sweepQuote, sweepSigner, sweepVsize, vaultStep } = await import(
@@ -226,7 +226,7 @@ test("vault steps follow the vault, the deposit address and the newest withdrawa
   assert.equal(step({ vault: { status: "unfunded" }, waitingSats: 0n }), "awaiting-bitcoin");
   assert.equal(step({ vault: { status: "unfunded" }, waitingSats: 5n }), "ready-to-deposit");
   assert.equal(step({ vault: null, waitingSats: 5n }), "ready-to-deposit");
-  assert.equal(step({ vault: { status: "unfunded" }, pendingDeposit: true, waitingSats: 5n }), "depositing");
+  assert.equal(step({ vault: { status: "unfunded" }, pendingDeposit: true, waitingSats: 5n }), "deposit-retry");
   assert.equal(step({ vault: { status: "submitted" }, waitingSats: 0n }), "depositing");
   assert.equal(step({ vault: { status: "confirmed" }, waitingSats: 0n }), "in-vault");
   for (const status of ["queued", "searching"])
@@ -332,12 +332,13 @@ const { hex } = await import("@scure/base");
 const BROADCAST_URL = "https://broadcast.test/api/tx";
 const VAULT_ID = "11111111-1111-4111-8111-111111111111";
 const JOB_ID = "22222222-2222-4222-8222-222222222222";
-const SCRIPT_HASH = new Uint8Array(32).fill(0xab);
+const VAULT_SCRIPT = hex.decode("51".repeat(SCRIPT_LEN));
+const SCRIPT_HASH = sha256(VAULT_SCRIPT);
 const FUNDING_TXID_INTERNAL = Uint8Array.from({ length: 32 }, (_, i) => i);
 /** The service writes txids in display order: the reverse of the bytes. */
 const FUNDING = { txid: hex.encode(Uint8Array.from(FUNDING_TXID_INTERNAL).reverse()), vout: 0, value: "500000" };
 const DESTINATION = p2wpkh(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true), NETWORK).address!;
-const DEST_SCRIPT = hex.encode(p2wpkh(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true), NETWORK).script);
+const DEST_SCRIPT = hex.encode(OutScript.encode(Address(NETWORK).decode(DESTINATION)));
 
 type Flow = ReturnType<typeof flow>;
 
@@ -388,6 +389,11 @@ function flow(setup: {
   /** The broadcast endpoint's answer to a raw transaction. */
   broadcast?: (rawHex: string) => Response;
   allocate?: "ok" | "response-lost";
+  restored?: boolean;
+  spent?: boolean;
+  resendable?: boolean;
+  resubmitFails?: number;
+  changeManifest?: boolean;
 }) {
   const { map, storage } = memoryStorage();
   const log: string[] = [];
@@ -407,12 +413,22 @@ function flow(setup: {
   };
   const refundCalls: { v: number; unsigned: Uint8Array; previous: Uint8Array[] }[] = [];
   const broadcasts: string[] = [];
-  const records = [record];
+  const records = setup.restored ? [] : [record];
+  let resubmits = 0;
   const verifiedAddresses: number[] = [];
   let allocations = 0;
   const nextPublicKey = secp256k1.getPublicKey(new Uint8Array(32).fill(9));
   const nextAddress = p2wpkh(nextPublicKey, NETWORK).address!;
   const app = {
+    async getState() {
+      return { walletId: record.walletId, namespace: setup.restored ? 0 : 1, records: records.length };
+    },
+    async getVault() {
+      return { root: record.root, scriptHash: SCRIPT_HASH, status: setup.restored ? "no-history" : "allocated" };
+    },
+    async getScript() {
+      return VAULT_SCRIPT;
+    },
     async getRecords() {
       return records;
     },
@@ -454,6 +470,12 @@ function flow(setup: {
     },
   };
   const fetch = (async (url: string, init?: RequestInit) => {
+    if (url.startsWith("https://mempool.space/api/tx/")) {
+      log.push(url.includes("/outspend/") ? "outspend" : "funding-tx");
+      return Response.json(url.includes("/outspend/") ? { spent: setup.spent ?? false } : {
+        txid: FUNDING.txid, status: { confirmed: true }, vout: [{ scriptpubkey: hex.encode(VAULT_SCRIPT), value: Number(FUNDING.value) }],
+      });
+    }
     if (String(url) === BROADCAST_URL) {
       broadcasts.push(String(init?.body));
       return setup.broadcast ? setup.broadcast(String(init?.body)) : new Response(Transaction.fromRaw(hex.decode(String(init?.body)), opts).id);
@@ -497,7 +519,7 @@ function flow(setup: {
         vaults: {
           async list() {
             await auth();
-            return { vaults: vault ? [vault] : [] };
+            return { vaults: vault ? [vault] : [], resendable: setup.resendable ? [VAULT_ID] : [] };
           },
         },
         deposits: {
@@ -508,6 +530,8 @@ function flow(setup: {
           },
           async resubmit() {
             log.push("resubmit");
+            if (++resubmits <= (setup.resubmitFails ?? 0)) throw new Error("offline");
+            await o.pendingDeposits!.delete(VAULT_ID);
             return { vault: { ...vault, status: "unfunded", funding: undefined }, submission: "rejected", reason: "fee too low" };
           },
         },
@@ -516,7 +540,12 @@ function flow(setup: {
             await auth();
             return job ? [job] : [];
           },
-          async create(input: unknown) {
+          async create(input: { feeRate?: string }) {
+            if (setup.changeManifest && input.feeRate) {
+              await o.authorizations!.claim(intentKey(hex.encode(SCRIPT_HASH)), schemaOrderedJson(
+                manifestFor(BigInt(Number(input.feeRate) * 1000), { outputValue: "1" }),
+              ));
+            }
             log.push(`create ${JSON.stringify(input)}`);
             return { job: {} };
           },
@@ -602,25 +631,81 @@ test("H2: a saved intent is resumed with the vault only, never with a new destin
   assert.equal(view.step, "withdrawal-not-started");
   assert.equal(view.destination, DESTINATION);
 
-  await f.backend.withdraw(DESTINATION, quiet);
+  const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
+  assert.equal(quote.feeSats, BigInt(m.fee));
+  assert.equal(quote.payoutSats, BigInt(m.outputValue));
+  assert.deepEqual(f.log, []);
+  await f.backend.withdraw(quote, quiet);
   assert.deepEqual(f.log, [`create ${JSON.stringify({ vaultId: VAULT_ID, costAccepted: true })}`]);
 
   f.log.length = 0;
   const other = p2wpkh(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true), NETWORK).address!;
-  await assert.rejects(f.backend.withdraw(other, quiet), /already set to withdraw to/);
+  await assert.rejects(f.backend.quoteWithdrawal(other, quiet), /already set to withdraw to/);
   assert.deepEqual(f.log, [], "nothing is created for another address");
 });
 
 test("a new withdrawal is quoted at the margin rate, after the funding check", async () => {
   const f = flow({ job: null, rates: { submit_fee_rate: 5 } });
-  await f.backend.withdraw(DESTINATION, quiet);
+  const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
+  assert.deepEqual(quote, { destination: DESTINATION, feeSats: 16_830n, payoutSats: 483_170n });
+  assert.equal(f.map.get(f.journalKey), undefined);
+  assert.deepEqual(f.log, []);
+  await assert.rejects(f.backend.withdraw({ ...quote, payoutSats: 1n }, quiet), /Review the withdrawal/);
+  await f.backend.withdraw(quote, quiet);
   assert.deepEqual(f.log, [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: DESTINATION, feeRate: "10", costAccepted: true })}`]);
+});
+
+test("a higher fee floor requires review of a fresh quote before starting a search", async () => {
+  const rates = { submit_fee_rate: 5 };
+  const f = flow({ rates });
+  const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
+  rates.submit_fee_rate = 12;
+  await assert.rejects(f.backend.withdraw(quote, quiet), /minimum network fee rose/);
+  assert.deepEqual(f.log, []);
+  assert.equal(f.map.get(f.journalKey), undefined);
+  const updated = await f.backend.quoteWithdrawal(DESTINATION, quiet);
+  assert.ok(updated.feeSats > quote.feeSats);
+});
+
+test("a payout changed by the SDK is blocked before the journal or job is written", async () => {
+  const f = flow({ changeManifest: true });
+  const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
+  await assert.rejects(f.backend.withdraw(quote, quiet), /changed after review/);
+  assert.equal(f.map.get(f.journalKey), undefined);
+  assert.deepEqual(f.log, []);
+});
+
+const { RECOVERY_ATTESTATION } = await import("../src/qsb/backend.ts");
+
+test("a restored Ledger can recover a registered vault and continue its exact job", async () => {
+  const m = manifestFor(10_000n);
+  const f = flow({ restored: true, job: { status: "awaiting_authorization", manifest: m, manifestHash: hashOf(schemaOrderedJson(m)) } });
+  assert.equal((await f.backend.snapshot(quiet)).vault, null);
+  await assert.rejects(f.backend.recoverVault!(0, "", quiet), /Type the recovery statement/);
+  await f.backend.recoverVault!(0, RECOVERY_ATTESTATION, quiet);
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.recovered, true);
+  assert.equal(view.step, "ready-to-approve");
+  await assert.rejects(f.backend.deposit(quiet), /can't take new deposits/);
+  await f.backend.finishWithdrawal(quiet);
+  assert.deepEqual(f.log, ["funding-tx", "outspend", "assemble", "submit"]);
+  assert.equal(f.map.get(f.journalKey), schemaOrderedJson(m));
+});
+
+test("recovery refuses an unknown script and fails closed before signing a spent output", async () => {
+  const wrong = flow({ restored: true, vault: { scriptHex: "52" } });
+  await assert.rejects(wrong.backend.recoverVault!(0, RECOVERY_ATTESTATION, quiet), /no registered vault matching/);
+  const spent = flow({ restored: true, spent: true });
+  await spent.backend.recoverVault!(0, RECOVERY_ATTESTATION, quiet);
+  await assert.rejects(spent.backend.quoteWithdrawal(DESTINATION, quiet), /already shows a spend/);
+  assert.deepEqual(spent.log, ["funding-tx", "outspend"]);
+  assert.equal(spent.map.get(spent.journalKey), undefined);
 });
 
 test("H2: a failed withdrawal isn't restarted: it needs the operator", async () => {
   const f = flow({ job: { status: "failed", error: "Search range exhausted", manifest: manifestFor(10_000n) } });
   assert.equal((await f.backend.snapshot(quiet)).vault!.step, "failed");
-  await assert.rejects(f.backend.withdraw(DESTINATION, quiet), /operator/);
+  await assert.rejects(f.backend.quoteWithdrawal(DESTINATION, quiet), /operator/);
   assert.ok(!f.log.some((l) => l.startsWith("create")));
 });
 
@@ -638,7 +723,7 @@ test("M5: a deposit the Ledger didn't record stops before any search or approval
   const other = { txid: new Uint8Array(32).fill(9), vout: 0, value: 500_000n };
   const fresh = flow({ job: null, record: { funding: other } });
   assert.equal((await fresh.backend.snapshot(quiet)).vault!.step, "failed");
-  await assert.rejects(fresh.backend.withdraw(DESTINATION, quiet), /isn't the one your Ledger recorded/);
+  await assert.rejects(fresh.backend.quoteWithdrawal(DESTINATION, quiet), /isn't the one your Ledger recorded/);
   assert.deepEqual(fresh.log, [], "no withdrawals.create");
 
   const m = manifestFor(10_000n);
@@ -721,19 +806,28 @@ test("M4: a paused search can be continued", async () => {
   assert.deepEqual(stuck.log, []);
 });
 
-test("L2: a pending deposit is resent once per session, and a refusal is shown", async () => {
-  const f = flow({ vault: { status: "unfunded", funding: undefined }, utxos: [{ txid: "aa".repeat(32), vout: 0, value: "500000" }] });
-  f.map.set(`qsb-pending:${VAULT_ID}`, JSON.stringify({ txid: "aa".repeat(32), amount: "1000", rawTxHex: "02" }));
-  const view = (await f.backend.snapshot(quiet)).vault!;
-  assert.deepEqual(f.log, ["resubmit"]);
-  // The fake's resubmit doesn't clear the pending copy (the SDK does on "rejected"); the refusal still shows.
-  f.map.delete(`qsb-pending:${VAULT_ID}`);
-  await f.backend.snapshot(quiet);
-  assert.deepEqual(f.log, ["resubmit"], "not resent again");
-  assert.equal(view.step, "depositing");
+test("a failed signed deposit resend stays available until its outcome is known", async () => {
+  const f = flow({ vault: { status: "unfunded", funding: undefined }, resubmitFails: 1,
+    utxos: [{ txid: "aa".repeat(32), vout: 0, value: "500000" }] });
+  f.map.set(`qsb-pending:${VAULT_ID}`, pendingDepositSpending([{ txid: "aa".repeat(32), vout: 0 }]));
+  assert.equal((await f.backend.snapshot(quiet)).vault!.step, "deposit-retry");
+  assert.ok(!f.log.includes("resubmit"));
+  await assert.rejects(f.backend.retryDeposit(quiet), /confirm the resend/);
+  assert.equal((await f.backend.snapshot(quiet)).vault!.step, "deposit-retry");
+  await assert.rejects(f.backend.retryDeposit(quiet), /fee too low/);
+  assert.equal(f.log.filter((line) => line === "resubmit").length, 2);
   const after = (await f.backend.snapshot(quiet)).vault!;
   assert.equal(after.step, "ready-to-deposit");
   assert.match(after.detail ?? "", /fee too low/);
+});
+
+test("a submitted deposit can resend the service's transaction without browser storage", async () => {
+  const f = flow({ vault: { status: "submitted" }, resendable: true, resubmitFails: 1 });
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.step, "depositing");
+  assert.equal(view.canRetryDeposit, true);
+  await assert.rejects(f.backend.retryDeposit(quiet), /confirm the resend/);
+  assert.equal((await f.backend.snapshot(quiet)).vault!.canRetryDeposit, true);
 });
 
 test("M6: bitcoin left at the deposit address after the deposit is shown", async () => {
@@ -746,7 +840,7 @@ test("M6: bitcoin left at the deposit address after the deposit is shown", async
 // ---- Refunds. ----
 
 const { refundVsize, refundQuote, refundableUtxos, refundScript, verifyRefund } = await import("../src/qsb/ledgerBackend.ts");
-const { p2tr, p2pkh, Address, OutScript } = await import("@scure/btc-signer");
+const { p2tr, p2pkh } = await import("@scure/btc-signer");
 const P2TR_DESTINATION = p2tr(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true).subarray(1), undefined, NETWORK).address!;
 
 test("a refund's vsize and fee: P2WPKH inputs, one output sized by the destination", () => {
@@ -815,7 +909,7 @@ test("nothing is refundable while a deposit is pending; a pending deposit's inpu
   const depositing = flow({ vault: { status: "unfunded", funding: undefined }, record: { funding: null }, utxos, previous });
   depositing.map.set(`qsb-pending:${VAULT_ID}`, pendingDepositSpending([utxos[0]]));
   const view = (await depositing.backend.snapshot(quiet)).vault!;
-  assert.equal(view.step, "depositing");
+  assert.equal(view.step, "deposit-retry");
   assert.equal(view.refundableSats, undefined);
   depositing.map.set(`qsb-pending:${VAULT_ID}`, pendingDepositSpending([utxos[0]]));
   await assert.rejects(depositing.backend.refund(DESTINATION, quiet), /deposit is on its way/);

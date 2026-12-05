@@ -119,7 +119,11 @@ export function demoBackend(): Backend {
         variant === "leftover" ? { step: "in-vault", waitingSats: 12_000n, leftoverSats: 12_000n, refundableSats: 12_000n } : { step: "in-vault" },
       );
     },
-    async withdraw(destination) {
+    async retryDeposit() {},
+    async quoteWithdrawal(destination) {
+      return { destination, feeSats: FEE, payoutSats: (vault().vaultSats ?? 0n) - FEE };
+    },
+    async withdraw({ destination }) {
       const current = vault();
       await wait(600);
       Object.assign(current, { step: "searching", destination, detail: undefined, txid: DEPOSIT_TXID, reference: "3f1c2a9e-demo" });

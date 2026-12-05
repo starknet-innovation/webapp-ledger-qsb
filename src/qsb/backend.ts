@@ -14,6 +14,10 @@ export type VaultStep =
   | "ready-to-deposit"
   /** The deposit (sweep) was sent; waiting for confirmation. */
   | "depositing"
+  /** A signed deposit is available to resend, but submission is unconfirmed. */
+  | "deposit-retry"
+  /** A recovered vault has no confirmed sweep and cannot be funded again. */
+  | "recovery-unfunded"
   /** The vault holds the bitcoin. A withdrawal can start. */
   | "in-vault"
   /**
@@ -46,6 +50,8 @@ export type VaultView = {
   step: VaultStep;
   /** The vault's own deposit address (P2WPKH, derived on the Ledger). */
   depositAddress: string;
+  /** This vault uses the Ledger's emergency path after loss of its records. */
+  recovered?: boolean;
   /** The Ledger has allocated this vault, but QSB has not registered it yet. */
   registrationPending?: boolean;
   /** Confirmed sats waiting at the deposit address (what a deposit would sweep, before fee). */
@@ -78,15 +84,25 @@ export type VaultView = {
    * a refund would leave more than dust after its fee; absent otherwise.
    */
   refundableSats?: bigint;
+  /** The service can resend a submitted deposit using the same signed bytes. */
+  canRetryDeposit?: boolean;
   /** The last refund this page sent, until the deposit address no longer holds its inputs. */
   refundTxid?: string;
   /** An identifier to give QSB's operator (the withdrawal's, else the vault's). */
   reference?: string;
 };
 
+export type WithdrawalQuote = Readonly<{
+  destination: string;
+  feeSats: bigint;
+  payoutSats: bigint;
+}>;
+
 export type Snapshot = {
   /** Vault indices on this Ledger, newest first. */
   vaultIndices: number[];
+  /** This Ledger can look up a vault whose records were lost. */
+  canRecover?: boolean;
   /** The current vault, or null when the user has none in progress. */
   vault: VaultView | null;
 };
@@ -94,6 +110,8 @@ export type Snapshot = {
 export interface Backend {
   /** Reads the Ledger and the QSB service. May ask the Ledger to approve a sign-in (`say` tells the user). */
   snapshot(say: Say): Promise<Snapshot>;
+  /** Opens a QSB-registered vault by index after confirming the user's recovery attestation. */
+  recoverVault?(index: number, attestation: string, say: Say): Promise<void>;
   /** Selects which Ledger vault subsequent reads and actions address. */
   selectVault(index: number): void;
   /**
@@ -105,8 +123,12 @@ export interface Backend {
   showDepositAddress(say: Say): Promise<void>;
   /** Sweeps everything at the deposit address into the vault (approve on the Ledger), then sends it. */
   deposit(say: Say): Promise<void>;
-  /** Starts the withdrawal's search: everything in the vault, minus the fee, to `destination`. */
-  withdraw(destination: string, say: Say): Promise<void>;
+  /** Resends only a previously signed deposit for the selected vault. */
+  retryDeposit(say: Say): Promise<void>;
+  /** Previews the exact fee and payout without creating a search or saving a new intent. */
+  quoteWithdrawal(destination: string, say: Say): Promise<WithdrawalQuote>;
+  /** Starts the search for the quote the user reviewed. */
+  withdraw(quote: WithdrawalQuote, say: Say): Promise<void>;
   /** Continues a paused search, when `canResume`. */
   resumeWithdrawal(say: Say): Promise<void>;
   /** Once the search is done: approve on the Ledger, then send. */
@@ -118,6 +140,8 @@ export interface Backend {
    */
   refund(destination: string, say: Say): Promise<{ txid: string }>;
 }
+
+export const RECOVERY_ATTESTATION = "I have never approved a withdrawal for this vault outside this QSB service";
 
 export const SATS = 100_000_000n;
 export const btc = (sats: bigint) => {

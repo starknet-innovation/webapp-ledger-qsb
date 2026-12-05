@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { config } from "./env";
 import { connectLedger, ledgerSupported, type Device } from "./ledger/device";
 import type { AppStatus } from "./ledger/session";
-import { btc, type Backend, type Snapshot, type VaultView } from "./qsb/backend";
+import { btc, RECOVERY_ATTESTATION, type Backend, type Snapshot, type VaultView, type WithdrawalQuote } from "./qsb/backend";
 import { demoBackend, demoDevice } from "./qsb/demo";
 
 // The real backend, loaded only when the vault flow is on, so the demo bundle doesn't carry it.
@@ -197,6 +197,7 @@ function Vault({ backend }: { backend: Backend }) {
   const [snap, setSnap] = useState<Snapshot>();
   const [vaultIndices, setVaultIndices] = useState<number[]>([]);
   const [loadError, setLoadError] = useState("");
+  const [recovering, setRecovering] = useState(false);
   const [loadHint, setLoadHint] = useState("");
   const action = useAction();
   // No polling while an action or another read is running: both may need the Ledger.
@@ -233,14 +234,13 @@ function Vault({ backend }: { backend: Backend }) {
       try {
         await reading.current;
         await work(say);
-        if (!changesVault) await refresh();
       } finally {
         if (changesVault) {
           // A vault can be allocated before its registration fails. Reload the selected vault
           // before letting the user sign against any vault shown on the previous screen.
           setSnap(undefined);
-          await refresh();
         }
+        await refresh();
         working.current = false;
       }
     });
@@ -291,14 +291,37 @@ function Vault({ backend }: { backend: Backend }) {
       </>
     );
 
+  const recover = backend.recoverVault;
+  const recoveryButton = recover && snap.canRecover && (
+    <button className="secondary" disabled={busy} onClick={() => setRecovering(true)}>
+      Recover an existing vault
+    </button>
+  );
+  if (recover && recovering)
+    return (
+      <RecoverVault
+        busy={busy}
+        onCancel={() => setRecovering(false)}
+        onRecover={(index, attestation) => act(async (say) => {
+          await recover(index, attestation, say);
+          setRecovering(false);
+        }, true)}
+      >
+        {feedback}
+      </RecoverVault>
+    );
+
   if (!vault)
     return (
       <>
         <h1>Create your vault</h1>
         <p>Your vault keeps your bitcoin safe, even from future quantum computers. Only your Ledger can open it.</p>
-        <button className="primary" disabled={busy} onClick={() => createVault()}>
-          {busy ? "Waiting for your Ledger…" : "Create my vault"}
-        </button>
+        <div className="vault-actions">
+          <button className="primary" disabled={busy} onClick={() => createVault()}>
+            {busy ? "Waiting for your Ledger…" : "Create my vault"}
+          </button>
+          {recoveryButton}
+        </div>
         {feedback}
         <p className="small">Your Ledger will ask you to approve three times.</p>
       </>
@@ -307,8 +330,43 @@ function Vault({ backend }: { backend: Backend }) {
   return (
     <>
       {vaultPicker}
+      {vault.recovered && <p className="note">Recovered vault #{vault.v}. Use this vault to withdraw or refund existing bitcoin.</p>}
       <VaultStepScreen key={vault.v} vault={vault} backend={backend} busy={busy} act={act} createVault={createVault} feedback={feedback} />
+      {recoveryButton}
     </>
+  );
+}
+
+function RecoverVault({ busy, onCancel, onRecover, children }: {
+  busy: boolean;
+  onCancel: () => void;
+  onRecover: (index: number, attestation: string) => void;
+  children: ReactNode;
+}) {
+  const [index, setIndex] = useState("");
+  const [attestation, setAttestation] = useState("");
+  const validIndex = /^\d+$/.test(index) && Number(index) < 2 ** 31;
+  return (
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      if (validIndex && attestation.trim() === RECOVERY_ATTESTATION) onRecover(Number(index), attestation);
+    }}>
+      <h1>Recover an existing vault</h1>
+      <p>Use a Ledger restored with the original wallet backup. Enter the vault number from your records.</p>
+      <p>Use only this copy of the vault from now on. A previous withdrawal approved outside QSB might still be at a miner. Approving a different withdrawal could expose the vault's bitcoin.</p>
+      <label htmlFor="recovery-index">Vault number</label>
+      <input id="recovery-index" inputMode="numeric" value={index} onChange={(event) => setIndex(event.target.value)} disabled={busy} />
+      <label htmlFor="recovery-attestation">Type this statement to continue</label>
+      <p><strong>{RECOVERY_ATTESTATION}</strong></p>
+      <input id="recovery-attestation" value={attestation} onChange={(event) => setAttestation(event.target.value)} disabled={busy} autoComplete="off" spellCheck={false} />
+      <div className="vault-actions">
+        <button className="primary" disabled={busy || !validIndex || attestation.trim() !== RECOVERY_ATTESTATION}>
+          {busy ? "Checking vault…" : "Recover vault"}
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={onCancel}>Cancel</button>
+      </div>
+      {children}
+    </form>
   );
 }
 
@@ -325,7 +383,7 @@ function VaultStepScreen(props: VaultScreenProps) {
   const { vault, backend, busy, act, feedback } = props;
   const [refunding, setRefunding] = useState(false);
   // Never while a deposit is on its way: sending its inputs back would cancel it.
-  const refundable = vault.step !== "depositing" && vault.refundableSats !== undefined ? vault.refundableSats : undefined;
+  const refundable = vault.step !== "depositing" && vault.step !== "deposit-retry" && vault.refundableSats !== undefined ? vault.refundableSats : undefined;
   if (refunding && refundable !== undefined)
     return (
       <Refund
@@ -507,6 +565,28 @@ function StepScreen(props: VaultScreenProps) {
         </>
       );
 
+    case "recovery-unfunded":
+      return (
+        <>
+          <h1>This vault has no confirmed deposit</h1>
+          {vault.waitingSats > 0n && <p>{btc(vault.waitingSats)} is at its deposit address.</p>}
+          <p>Recovered vaults can't take new deposits.</p>
+          {feedback}
+        </>
+      );
+
+    case "deposit-retry":
+      return (
+        <>
+          <h1>Deposit submission is unconfirmed</h1>
+          <p>Retry sending the transaction you already approved on your Ledger.</p>
+          <button className="primary" disabled={busy} onClick={() => act((say) => backend.retryDeposit(say))}>
+            {busy ? "Sending…" : "Retry sending deposit"}
+          </button>
+          {feedback}
+        </>
+      );
+
     case "depositing":
       return (
         <>
@@ -514,34 +594,28 @@ function StepScreen(props: VaultScreenProps) {
           <p className="amount">{btc(amount)}</p>
           <p>Waiting for the Bitcoin network to confirm it. Only one mining pool, MARA, takes vault transactions, so this usually takes a few hours and can take longer. You can close this page.</p>
           {vault.txid && <TxLink txid={vault.txid} />}
+          {vault.canRetryDeposit && (
+            <button className="secondary" disabled={busy} onClick={() => act((say) => backend.retryDeposit(say))}>
+              {busy ? "Sending…" : "Resend signed deposit"}
+            </button>
+          )}
           {feedback}
           <p className="small">This page updates by itself.</p>
         </>
       );
 
     case "in-vault":
-      return (
-        <Withdraw sats={vault.vaultSats} busy={busy} onSubmit={(destination) => act((say) => backend.withdraw(destination, say))}>
-          {feedback}
-        </Withdraw>
-      );
-
     case "withdrawal-not-started":
       return (
-        <>
-          <h1>Your withdrawal hasn't started yet</h1>
-          <p>QSB didn't receive it last time. It's set to send everything in your vault to:</p>
-          {vault.destination && <Mono>{vault.destination}</Mono>}
-          <button
-            className="primary"
-            disabled={busy || !vault.destination}
-            onClick={() => act((say) => backend.withdraw(vault.destination!, say))}
-          >
-            {busy ? "Starting…" : "Start the withdrawal"}
-          </button>
+        <Withdraw
+          sats={vault.vaultSats}
+          busy={busy}
+          fixedDestination={vault.step === "withdrawal-not-started" ? vault.destination : undefined}
+          onQuote={(destination, onReady) => act(async (say) => onReady(await backend.quoteWithdrawal(destination, say)))}
+          onConfirm={(quote) => act((say) => backend.withdraw(quote, say))}
+        >
           {feedback}
-          <p className="small">It can't be changed now: this vault is already set to this address.</p>
-        </>
+        </Withdraw>
       );
 
     case "searching":
@@ -662,12 +736,16 @@ function StepScreen(props: VaultScreenProps) {
           <p>Your bitcoin was sent to:</p>
           {vault.destination && <Mono>{vault.destination}</Mono>}
           {vault.txid && <TxLink txid={vault.txid} />}
-          <p>This vault is finished. To protect more bitcoin, create a new one.</p>
-          <button className="primary" disabled={busy} onClick={() => createVault()}>
-            {busy ? "Waiting for your Ledger…" : "Create a new vault"}
-          </button>
+          {!vault.recovered && (
+            <>
+              <p>This vault is finished. To protect more bitcoin, create a new one.</p>
+              <button className="primary" disabled={busy} onClick={() => createVault()}>
+                {busy ? "Waiting for your Ledger…" : "Create a new vault"}
+              </button>
+              <p className="small">Your Ledger will ask you to approve three times.</p>
+            </>
+          )}
           {feedback}
-          <p className="small">Your Ledger will ask you to approve three times.</p>
         </>
       );
 
@@ -690,40 +768,78 @@ const bitcoinAddress = (input: string) => {
   return /^(bc1[02-9ac-hj-np-z]{11,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/.test(address) ? address : undefined;
 };
 
-function Withdraw(props: { sats?: bigint; busy: boolean; onSubmit: (destination: string) => void; children: ReactNode }) {
+function Withdraw(props: {
+  sats?: bigint;
+  busy: boolean;
+  fixedDestination?: string;
+  onQuote: (destination: string, onReady: (quote: WithdrawalQuote) => void) => void;
+  onConfirm: (quote: WithdrawalQuote) => void;
+  children: ReactNode;
+}) {
   const [destination, setDestination] = useState("");
   const [problem, setProblem] = useState("");
+  const [quote, setQuote] = useState<WithdrawalQuote>();
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    const address = bitcoinAddress(destination.trim());
+    const address = bitcoinAddress((props.fixedDestination ?? destination).trim());
     if (!address) return setProblem("That doesn't look like a Bitcoin address. It should start with bc1, 1 or 3.");
     setProblem("");
-    props.onSubmit(address);
+    props.onQuote(address, setQuote);
   };
+  if (quote)
+    return (
+      <>
+        <h1>Review your withdrawal</h1>
+        <p>Destination</p>
+        <Mono>{quote.destination}</Mono>
+        <p>Miner fee <strong>{btc(quote.feeSats)}</strong></p>
+        <p>You receive <strong>{btc(quote.payoutSats)}</strong></p>
+        <p>Starting the search fixes the destination and fee. You'll approve the transaction on your Ledger when the search is ready.</p>
+        <div className="vault-actions">
+          <button
+            className="primary"
+            disabled={props.busy}
+            onClick={() => {
+              props.onConfirm(quote);
+              setQuote(undefined);
+            }}
+          >
+            Start withdrawal
+          </button>
+          <button className="secondary" disabled={props.busy} onClick={() => setQuote(undefined)}>Back</button>
+        </div>
+        {props.children}
+      </>
+    );
   return (
     <form onSubmit={submit} noValidate>
       <h1>{props.sats !== undefined ? `${btc(props.sats)} is in your vault` : "Your bitcoin is in your vault"}</h1>
-      <label htmlFor="destination">Withdraw everything to this Bitcoin address</label>
-      <input
-        id="destination"
-        autoComplete="off"
-        autoCapitalize="off"
-        spellCheck={false}
-        placeholder="bc1…"
-        value={destination}
-        onChange={(e) => setDestination(e.target.value)}
-        disabled={props.busy}
-        aria-invalid={problem ? true : undefined}
-      />
+      {props.fixedDestination ? (
+        <>
+          <p>Your saved withdrawal destination</p>
+          <Mono>{props.fixedDestination}</Mono>
+        </>
+      ) : (
+        <>
+          <label htmlFor="destination">Withdraw everything to this Bitcoin address</label>
+          <input
+            id="destination"
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            placeholder="bc1…"
+            value={destination}
+            onChange={(e) => setDestination(e.target.value)}
+            disabled={props.busy}
+            aria-invalid={problem ? true : undefined}
+          />
+        </>
+      )}
       {problem && <p className="error">{problem}</p>}
       <button className="primary" disabled={props.busy}>
-        {props.busy ? "Starting…" : "Withdraw"}
+        {props.busy ? "Checking…" : "Review withdrawal"}
       </button>
       {props.children}
-      <p className="small">
-        A withdrawal empties the vault and takes several hours. Check the address: it can't be changed once started.
-        You'll approve it on your Ledger at the end.
-      </p>
     </form>
   );
 }

@@ -21,6 +21,7 @@ import { p2tr, p2wpkh } from "@scure/btc-signer";
 import { firstValueFrom, timeout } from "rxjs";
 import { assembleDisclosed, descriptorFor, readDeviceVault, type DeviceVault } from "../src/qsb/deviceVault.ts";
 import { openSession, type Device } from "../src/ledger/session.ts";
+import { RECOVERY_ATTESTATION } from "../src/qsb/backend.ts";
 import { hex } from "../src/vendor/pqb-core/primitives.ts";
 import { pinFields } from "../src/vendor/pqb-core/spend.ts";
 import { serializeTx as serializeCoreTx, type Tx as CoreTx } from "../src/vendor/pqb-core/tx.ts";
@@ -156,6 +157,31 @@ let sweep: { raw: Uint8Array; value: bigint };
 const DEPOSIT_VALUE = 100_000n;
 const SWEEP_FEE = 1_000n;
 const WITHDRAW_FEE = 2_000n;
+
+test("the webapp can look up a vault on a Ledger with no vault history", async () => {
+  process.env.QSB_NETWORK = "mainnet";
+  const { ledgerBackend } = await import("../src/qsb/ledgerBackend.ts");
+  const index = 0;
+  const [info, script] = await run(async (app) => [await app.getVault(index), await app.getScript(index)] as const);
+  assert.equal(info.status, "no-history");
+  const serviceVault = { id: "recovery-fixture", config: "PQB", scriptHash: hex(info.scriptHash), scriptHex: hex(script), status: "unfunded" };
+  const page = ledgerBackend(ledger, {
+    api: "https://test.invalid",
+    fetch: async () => { throw new Error("Recovery fixture must stay offline."); },
+    client: () => ({
+      vaults: { list: async () => ({ vaults: [serviceVault] }) },
+      utxos: async () => [],
+      rates: async () => ({ submit_fee_rate: 1 }),
+    }) as never,
+  });
+  const quiet = () => {};
+  assert.equal((await page.snapshot(quiet)).vault, null);
+  await page.recoverVault!(index, RECOVERY_ATTESTATION, quiet);
+  const restored = await page.snapshot(quiet);
+  assert.equal(restored.vault?.recovered, true);
+  assert.equal(restored.vault?.step, "recovery-unfunded");
+  assert.equal((await records()).length, 0, "looking up a recovered vault never allocates a record");
+});
 
 test("ALLOCATE on a fresh seed: first use, then create", async () => {
   const before = await run((app) => app.getState());

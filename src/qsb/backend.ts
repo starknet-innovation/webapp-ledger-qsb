@@ -16,6 +16,8 @@ export type VaultStep =
   | "depositing"
   /** A signed deposit is available to resend, but submission is unconfirmed. */
   | "deposit-retry"
+  /** The vault's one deposit was signed but the miner refused it: it can't take another. `detail` may say why. */
+  | "deposit-closed"
   /** A recovered vault has no confirmed sweep and cannot be funded again. */
   | "recovery-unfunded"
   /** The vault holds the bitcoin. A withdrawal can start. */

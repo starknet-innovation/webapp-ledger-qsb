@@ -551,7 +551,6 @@ function StepScreen(props: VaultScreenProps) {
           <h1>Your bitcoin has arrived</h1>
           <p className="amount">{btc(vault.waitingSats)}</p>
           <p>It's waiting at your deposit address. Move it into your vault to protect it.</p>
-          {vault.detail && <p className="error">{vault.detail}</p>}
           <div className="vault-actions">
             <button className="primary" disabled={busy} onClick={() => act((say) => backend.deposit(say))}>
               Move it into your vault
@@ -562,6 +561,20 @@ function StepScreen(props: VaultScreenProps) {
           </div>
           {feedback}
           <p className="small">You'll confirm the amount on your Ledger. A vault takes one deposit.</p>
+        </>
+      );
+
+    case "deposit-closed":
+      return (
+        <>
+          <h1>This vault can't take another deposit</h1>
+          {vault.detail && <p>{vault.detail}</p>}
+          <p>A vault's deposit is signed only once, and this one didn't go through. Create a new vault for your bitcoin.</p>
+          {vault.waitingSats > 0n && <p>{btc(vault.waitingSats)} is still at this vault's deposit address. You can send it to the new vault's address.</p>}
+          <button className="primary" disabled={busy} onClick={() => createVault(true)}>
+            Create a new vault
+          </button>
+          {feedback}
         </>
       );
 

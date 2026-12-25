@@ -361,8 +361,10 @@ export type StepInput = {
   sweepableSats?: bigint;
   /** Below this, bitcoin at the deposit address waits for more (see minimumDeposit). */
   minimumSats?: bigint;
-  /** The miner refused this vault's last deposit, with its reason. */
+  /** The miner refused this vault's deposit, with its reason. */
   depositRejected?: string;
+  /** This browser's journal records a signed deposit for the vault: the SDK never signs another. */
+  depositRecorded?: boolean;
   job?: JobLike | null;
   /** This browser's journal holds a withdrawal intent for the vault, but QSB has no withdrawal yet. */
   savedIntent?: boolean;
@@ -394,14 +396,15 @@ export function vaultStep(input: StepInput): { step: VaultStep; detail?: string;
   if (vault?.status === "spent") return { step: "sent" };
   if (!vault || vault.status === "unfunded") {
     if (input.pendingDeposit) return { step: "deposit-retry" };
-    const rejected =
-      input.depositRejected !== undefined
-        ? `Your last deposit wasn't accepted${input.depositRejected ? ` (${input.depositRejected})` : ""}. Nothing left the deposit address. Try again.`
-        : undefined;
+    if (input.depositRejected !== undefined || input.depositRecorded)
+      return {
+        step: "deposit-closed",
+        ...(input.depositRejected ? { detail: `The miner didn't accept this vault's deposit (${input.depositRejected}).` } : {}),
+      };
     if (input.waitingSats === 0n) return { step: "awaiting-bitcoin" };
     if (input.minimumSats !== undefined && (input.sweepableSats ?? input.waitingSats) < input.minimumSats)
       return { step: "awaiting-bitcoin", detail: "This is below the minimum needed to move it into this vault." };
-    return rejected ? { step: "ready-to-deposit", detail: rejected } : { step: "ready-to-deposit" };
+    return { step: "ready-to-deposit" };
   }
   if (vault.status === "submitted") return { step: "depositing" };
   if (input.fundingMismatch)
@@ -456,6 +459,9 @@ const sha256Hex = (text: string) => hex.encode(sha256(new TextEncoder().encode(t
  * `:1`, `:2`… for each one that replaced a cancelled intent. QSB is mainnet only.
  */
 export const intentKey = (scriptHash: string, n = 0) => `qsb-intent:mainnet:${scriptHash}${n ? `:${n}` : ""}`;
+
+/** The SDK's journal key for the outpoint of a vault's signed deposit, claimed before it is sent. */
+export const depositKey = (scriptHash: string) => `qsb-deposit:mainnet:${scriptHash}`;
 
 /** True for the key of any of the vault's intents, and false for a cancellation record's. */
 const isIntentKey = (key: string, scriptHash: string) => {
@@ -724,6 +730,10 @@ const SDK_ERRORS: Partial<Record<QsbErrorCode, string>> = {
   miner_quote_unavailable: "The network fee couldn't be checked. Try again in a moment.",
   refused_by_service: "QSB isn't taking this request right now. A withdrawal you were starting is saved: start it later, or cancel it.",
   deposit_refused: `QSB can't take a deposit into this vault. Don't approve or send another one for it. One that was already sent may still confirm. ${CONTACT}`,
+  deposit_recorded: "A deposit into this vault was already signed, so it can't take another. Create a new vault for this bitcoin.",
+  funding_unrecorded: `Neither your Ledger nor this browser has a record of this vault's deposit. Nothing was started. ${SAFE} ${CONTACT}`,
+  funding_mismatch: `The deposit QSB has for this vault isn't the one on record here or on your Ledger. Nothing was started. ${SAFE} ${CONTACT}`,
+  withdrawal_signature_required: `QSB is set to ask for a signature this page can't make before starting a withdrawal from this vault. Nothing was started. ${CONTACT}`,
   withdrawal_intent_elsewhere: `This browser's saved withdrawal belongs to another QSB record of this vault. Nothing was changed. ${CONTACT}`,
   withdrawal_exists: "QSB already has a withdrawal from this vault, so it can't be cancelled or replaced. This page follows that one.",
   withdrawal_solver_changed: "QSB can't run this saved withdrawal any more. Nothing was started. Cancel it, then start a new one.",
@@ -736,8 +746,31 @@ const SDK_ERRORS: Partial<Record<QsbErrorCode, string>> = {
   submission_uncertain: MAYBE_SENT,
 };
 
-/** A Plain error for anything that went wrong, with the original kept as `cause`. */
-function plain(error: unknown, fallback: string): Plain {
+/** What an unrecognised error says about itself: its message, and the service's status and code. */
+function details(error: unknown): string {
+  // The Ledger kit rejects with tagged objects that aren't Errors.
+  const e = (typeof error === "object" && error !== null ? error : { message: error }) as {
+    _tag?: unknown; message?: unknown; originalError?: { message?: unknown };
+  };
+  const said = [...new Set([e._tag, e.message, e.originalError?.message])]
+    .filter((x): x is string => typeof x === "string" && x.trim() !== "")
+    .join(": ");
+  const answer = error instanceof ApiRequestError ? `HTTP ${error.status}${error.code ? `, ${error.code}` : ""}` : "";
+  const all = [said, answer && `(${answer})`].filter(Boolean).join(" ").replace(/\s+/g, " ");
+  return all.length > 300 ? `${all.slice(0, 299)}…` : all;
+}
+
+/** What the Ledger app's refusal means for the user, where there is something they can do. */
+const DEVICE_REFUSED: Record<number, string> = {
+  0x5515: "Your Ledger is locked. Unlock it, open the QSB app and try again.",
+  0x6901: "Dismiss the status screen on your Ledger, then try again.",
+};
+
+/**
+ * A Plain error for anything that went wrong, with the original kept as `cause`. An error this page
+ * doesn't recognise is shown after the fallback, so the user can report it.
+ */
+export function plain(error: unknown, fallback: string): Plain {
   if (error instanceof Plain) return error;
   if (error instanceof QsbError && SDK_ERRORS[error.code]) return new Plain(SDK_ERRORS[error.code]!, { cause: error });
   if (error instanceof ApiRequestError) {
@@ -748,6 +781,8 @@ function plain(error: unknown, fallback: string): Plain {
     if (error.status === 403) return new Plain("QSB isn't open to this vault right now. Try again later.", { cause: error });
     if (error.status === 429) return new Plain("QSB is busy. Try again in a minute.", { cause: error });
   }
+  if (error instanceof PqbStatusError && DEVICE_REFUSED[error.statusWord])
+    return new Plain(DEVICE_REFUSED[error.statusWord], { cause: error });
   const message = error instanceof Error ? error.message : "";
   if (error instanceof TypeError && /fetch|network|load/i.test(message))
     return new Plain("Couldn't reach QSB. Check your internet connection and try again.", { cause: error });
@@ -758,7 +793,8 @@ function plain(error: unknown, fallback: string): Plain {
   if (/switched off|disabled/i.test(message)) return new Plain("QSB isn't taking transactions right now. Try again later.", { cause: error });
   if (/submission to MARA isn't confirmed/i.test(message))
     return new Plain("Your deposit is signed, but QSB couldn't confirm it was sent. Try again: the same deposit is resent.", { cause: error });
-  return new Plain(fallback, { cause: error });
+  const more = details(error);
+  return new Plain(more ? `${fallback} Details: ${more}` : fallback, { cause: error });
 }
 
 // ---- The backend. ----
@@ -1249,6 +1285,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           sweepableSats,
           minimumSats,
           depositRejected: current ? rejected.get(current.id) : undefined,
+          depositRecorded: !!current && !funded && (await journal.get(depositKey(current.scriptHash))) !== undefined,
           job,
           savedIntent: intent !== undefined,
           fundingMismatch: !!current && funded && fundingDiffers(c.record, current.funding),
@@ -1261,7 +1298,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         });
         const recovered = isRecovered(c.record);
         const { detail, canResume } = viewState;
-        const step = recovered && (viewState.step === "ready-to-deposit" || viewState.step === "awaiting-bitcoin")
+        const step = recovered && ["ready-to-deposit", "awaiting-bitcoin", "deposit-closed"].includes(viewState.step)
           ? "recovery-unfunded"
           : viewState.step;
         const savedDestination = !job && intent !== undefined ? (JSON.parse(intent) as Manifest).destination : undefined;
@@ -1393,7 +1430,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         const vault = (await serviceVault(c)) ?? (await register(c));
         const refused = (reason?: string) => {
           rejected.set(vault.id, reason ?? "");
-          return new Plain(`The deposit wasn't accepted${reason ? `: ${reason}` : "."} Nothing left the deposit address. Try again.`);
+          return new Plain(`The deposit wasn't accepted${reason ? `: ${reason}` : "."} Nothing left the deposit address. This vault can't take another deposit.`);
         };
         if (await pending.get(vault.id)) {
           await resendDeposit(c, vault.id);
@@ -1485,10 +1522,20 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         if (saved !== review.saved) throw new Plain("The withdrawal changed. Review it again before starting.");
         if (review.rate < minerFloor(await withClient(c, (q) => q.rates())))
           throw new Plain("The minimum network fee rose. Get a new withdrawal quote.");
+        // Which output is the user's deposit, for a vault this browser's journal has none for. The Ledger
+        // records it with every sweep. A recovered vault may have no record: then it is the one QSB
+        // reports, which withdrawalTarget has just checked on Bitcoin.
+        const deposit = recordFunding(c.record) ?? (isRecovered(c.record) ? funding : undefined);
         starting = review;
         try {
           await withClient(c, (q) => q.withdrawals.create(saved === undefined
-            ? { vaultId: vault.id, destination: quote.destination, feeRate: feeRateText(review.rate), costAccepted: true }
+            ? {
+                vaultId: vault.id,
+                destination: quote.destination,
+                feeRate: feeRateText(review.rate),
+                ...(deposit ? { funding: { txid: deposit.txid, vout: deposit.vout } } : {}),
+                costAccepted: true,
+              }
             : { vaultId: vault.id, costAccepted: true }));
         } finally {
           starting = undefined;

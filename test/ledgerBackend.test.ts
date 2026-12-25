@@ -12,7 +12,7 @@ const { feeRateText, localJournal, localPendingDeposits, minerFloor, minerRate, 
   "../src/qsb/ledgerBackend.ts"
 );
 const { shellLock } = await import("../src/qsb/deviceVault.ts");
-const { Plain } = await import("../src/ledger/session.ts");
+const { Plain, PqbStatusError } = await import("../src/ledger/session.ts");
 
 const SCRIPT_LEN = shellLock().script.length;
 const opts = { allowUnknownInputs: true, allowUnknownOutputs: true };
@@ -282,8 +282,10 @@ test("a paused search: the owner continues a plain or deployment pause, the oper
 
 test("a refused deposit is shown on the deposit screen", () => {
   const s = vaultStep({ vault: { status: "unfunded" }, waitingSats: 100_000n, minimumSats: 50_000n, depositRejected: "fee too low" });
-  assert.equal(s.step, "ready-to-deposit");
-  assert.match(s.detail ?? "", /wasn't accepted \(fee too low\)/);
+  assert.equal(s.step, "deposit-closed");
+  assert.match(s.detail ?? "", /didn't accept .* \(fee too low\)/);
+  assert.equal(vaultStep({ vault: { status: "unfunded" }, waitingSats: 0n, depositRecorded: true }).step, "deposit-closed", "after a reload too");
+  assert.equal(vaultStep({ vault: { status: "unfunded" }, waitingSats: 0n, depositRecorded: true, pendingDeposit: true }).step, "deposit-retry");
 });
 
 test("a refund pays the market rate, not MARA's", () => {
@@ -336,7 +338,7 @@ test("a withdrawal is quoted above MARA's floor: max(2 × floor, floor + 2 sat/v
 // ---- Flows: the backend with a fake Ledger and a fake SDK client. ----
 
 type QsbErrorCode = import("@starknet-innovation/qsb-sdk").QsbErrorCode;
-const { ledgerBackend, canonicalIntent, currentIntent, intentKey, reclaimProblem, withdrawalVsizeFor } = await import("../src/qsb/ledgerBackend.ts");
+const { ledgerBackend, canonicalIntent, currentIntent, depositKey, intentKey, reclaimProblem, withdrawalVsizeFor } = await import("../src/qsb/ledgerBackend.ts");
 const { hex } = await import("@scure/base");
 const { QsbClient, QsbError } = await import("@starknet-innovation/qsb-sdk");
 
@@ -350,6 +352,9 @@ const FUNDING_TXID_INTERNAL = Uint8Array.from({ length: 32 }, (_, i) => i);
 const FUNDING = { txid: hex.encode(Uint8Array.from(FUNDING_TXID_INTERNAL).reverse()), vout: 0, value: "500000" };
 const DESTINATION = p2wpkh(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true), NETWORK).address!;
 const DEST_SCRIPT = hex.encode(OutScript.encode(Address(NETWORK).decode(DESTINATION)));
+
+/** What the SDK is told the user's deposit is. */
+const DEPOSIT = { txid: FUNDING.txid, vout: FUNDING.vout };
 
 type Flow = ReturnType<typeof flow>;
 
@@ -682,12 +687,12 @@ test("a new withdrawal is quoted at the margin rate, after the funding check", a
   assert.deepEqual(f.log, []);
   await assert.rejects(f.backend.withdraw({ ...quote, payoutSats: 1n }, quiet), /Review the withdrawal/);
   await f.backend.withdraw(quote, quiet);
-  assert.deepEqual(f.log, [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: DESTINATION, feeRate: "10", costAccepted: true })}`]);
+  assert.deepEqual(f.log, [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: DESTINATION, feeRate: "10", funding: DEPOSIT, costAccepted: true })}`]);
 });
 
 // ---- Cancelling a withdrawal QSB never received. ----
 
-test("the current intent is read exactly as the SDK reads it", async () => {
+test("the journal is read exactly as the SDK reads and writes it", async () => {
   const { map, storage } = memoryStorage();
   const journal = localJournal(storage, () => {});
   const scriptHash = hex.encode(SCRIPT_HASH);
@@ -695,7 +700,7 @@ test("the current intent is read exactly as the SDK reads it", async () => {
     baseUrl: "https://qsb.test", signer: { address: deposit.address, publicKey: hex.encode(deposit.publicKey), signPsbt() {} },
     authorizations: journal, custody: { confirmVault() {}, authorizeWithdrawal() {} }, credentials: { get() {} },
   } as never);
-  const fromSdk = () => (sdk as unknown as { currentIntent(v: { scriptHash: string }): Promise<unknown> }).currentIntent({ scriptHash });
+  const fromSdk = () => (sdk as unknown as { signing: { currentIntent(v: { scriptHash: string }): Promise<unknown> } }).signing.currentIntent({ scriptHash });
   const same = async (expected: { key: string; text?: string }) => {
     assert.deepEqual(await currentIntent(journal, scriptHash), expected);
     assert.deepEqual(await fromSdk(), expected);
@@ -711,6 +716,9 @@ test("the current intent is read exactly as the SDK reads it", async () => {
   map.set(`qsb-journal:qsb-intent:mainnet:${scriptHash}:1:cancelled`, hashOf("another"));
   await assert.rejects(currentIntent(journal, scriptHash), /damaged/);
   await assert.rejects(fromSdk(), /doesn't match/);
+
+  await (sdk as unknown as { recordDeposit(v: { scriptHash: string }, p: { txid: string; vout: number }): Promise<void> }).recordDeposit({ scriptHash }, { txid: FUNDING.txid, vout: 0 });
+  assert.equal(await journal.get(depositKey(scriptHash)), JSON.stringify({ txid: FUNDING.txid, vout: 0 }));
 });
 
 test("a withdrawal stuck below the minimum fee can be cancelled and replaced", async () => {
@@ -729,7 +737,7 @@ test("a withdrawal stuck below the minimum fee can be cancelled and replaced", a
   // Any address, at today's fee.
   const quote = await f.backend.quoteWithdrawal(P2TR_DESTINATION, quiet);
   await f.backend.withdraw(quote, quiet);
-  assert.deepEqual(f.log.slice(1), [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: P2TR_DESTINATION, feeRate: "10", costAccepted: true })}`]);
+  assert.deepEqual(f.log.slice(1), [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: P2TR_DESTINATION, feeRate: "10", funding: DEPOSIT, costAccepted: true })}`]);
   assert.equal(JSON.parse(f.map.get(`${f.journalKey}:1`)!).destination, P2TR_DESTINATION);
   assert.equal(f.map.get(f.journalKey), old);
 });
@@ -843,6 +851,29 @@ test("the SDK's error codes are shown in the user's words", async () => {
     const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
     await assert.rejects(f.backend.withdraw(quote, quiet), expected);
   }
+});
+
+test("a recovered vault without a Ledger record names the deposit checked on Bitcoin", async () => {
+  const f = flow({ restored: true, job: null });
+  await f.backend.recoverVault!(0, RECOVERY_ATTESTATION, quiet);
+  await f.backend.withdraw(await f.backend.quoteWithdrawal(DESTINATION, quiet), quiet);
+  assert.deepEqual(f.log, ["funding-tx", "outspend", "funding-tx", "outspend",
+    `create ${JSON.stringify({ vaultId: VAULT_ID, destination: DESTINATION, feeRate: "10", funding: DEPOSIT, costAccepted: true })}`]);
+});
+
+test("without a deposit on the Ledger's record, the SDK is left to its own journal", async () => {
+  const f = flow({ job: null, record: { funding: null } });
+  await f.backend.withdraw(await f.backend.quoteWithdrawal(DESTINATION, quiet), quiet);
+  assert.deepEqual(f.log, [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: DESTINATION, feeRate: "10", costAccepted: true })}`]);
+});
+
+test("a vault whose signed deposit was refused offers its bitcoin back, not another deposit", async () => {
+  const f = flow({ vault: { status: "unfunded", funding: undefined }, utxos: [{ txid: "aa".repeat(32), vout: 0, value: "500000" }] });
+  assert.equal((await f.backend.snapshot(quiet)).vault!.step, "ready-to-deposit");
+  f.map.set(`qsb-journal:${depositKey(hex.encode(SCRIPT_HASH))}`, JSON.stringify(DEPOSIT));
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.step, "deposit-closed");
+  assert.equal(view.refundableSats, 500_000n);
 });
 
 test("a higher fee floor requires review of a fresh quote before starting a search", async () => {
@@ -1007,7 +1038,7 @@ test("a failed signed deposit resend stays available until its outcome is known"
   await assert.rejects(f.backend.retryDeposit(quiet), /fee too low/);
   assert.equal(f.log.filter((line) => line === "resubmit").length, 2);
   const after = (await f.backend.snapshot(quiet)).vault!;
-  assert.equal(after.step, "ready-to-deposit");
+  assert.equal(after.step, "deposit-closed");
   assert.match(after.detail ?? "", /fee too low/);
 });
 
@@ -1228,4 +1259,23 @@ test("a mined deposit is checked with QSB, which then records it as confirmed", 
   const confirmed = flow({ job: null });
   await confirmed.backend.snapshot(quiet);
   assert.ok(!confirmed.log.some((l) => l.startsWith("status")), "a confirmed vault isn't checked again");
+});
+
+test("an error this page doesn't recognise is shown with its cause", async () => {
+  const { plain } = await import("../src/qsb/ledgerBackend.ts");
+  const { ApiRequestError } = await import("@starknet-innovation/qsb-sdk");
+  const show = (error: unknown) => plain(error, "It didn't work.").message;
+  assert.equal(show(new Error("Wallet changed the transaction.")), "It didn't work. Details: Wallet changed the transaction.");
+  assert.equal(show(new ApiRequestError("Chain unavailable.", 503, "chain_unavailable")), "It didn't work. Details: Chain unavailable. (HTTP 503, chain_unavailable)");
+  // The Ledger kit's errors aren't Error instances.
+  assert.equal(show({ _tag: "DeviceDisconnected", originalError: new Error("device closed") }), "It didn't work. Details: DeviceDisconnected: device closed");
+  assert.equal(show(new PqbStatusError(0xb007)), "It didn't work. Details: QSB app refused the command: 0xb007 (UNSUPPORTED_LAYOUT)");
+  assert.equal(show(undefined), "It didn't work.");
+  assert.ok(show(new Error("x".repeat(5000))).length < 400);
+  // Known errors keep their own words, and the original stays as the cause.
+  assert.match(show(new PqbStatusError(0x6901)), /^Dismiss the status screen/);
+  assert.match(show(new PqbStatusError(0x5515)), /^Your Ledger is locked/);
+  assert.equal(show(new Plain("Already plain.")), "Already plain.");
+  const cause = new Error("why");
+  assert.equal(plain(cause, "It didn't work.").cause, cause);
 });

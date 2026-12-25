@@ -8,7 +8,7 @@ import { base64 } from "@scure/base";
 import { Address, NETWORK, OutScript, Transaction, p2wpkh } from "@scure/btc-signer";
 
 process.env.QSB_NETWORK ??= "mainnet";
-const { feeRateText, localJournal, localPendingDeposits, minerRate, qsbFetch, sweepQuote, sweepSigner, sweepVsize, vaultStep } = await import(
+const { feeRateText, localJournal, localPendingDeposits, minerFloor, minerRate, refundRate, qsbFetch, sweepQuote, sweepSigner, sweepVsize, vaultStep } = await import(
   "../src/qsb/ledgerBackend.ts"
 );
 const { shellLock } = await import("../src/qsb/deviceVault.ts");
@@ -69,10 +69,14 @@ test("the estimate is an upper bound on a real signed sweep", () => {
 });
 
 test("the miner rate is MARA's minimum, rounded up to millisats", () => {
-  assert.equal(minerRate({ submit_fee_rate: 1 }), 1000n);
-  assert.equal(minerRate({ submit_fee_rate: 1, market_rate: 4.03 }), 4030n);
-  assert.equal(minerRate({ submit_fee_rate: 2.5, market_rate: 1 }), 2500n);
-  assert.equal(minerRate({ submit_fee_rate: 0 }), 1000n);
+  assert.equal(minerRate({ slipstream_rate: 1, submit_fee_rate: 1 }), 1000n);
+  assert.equal(minerRate({ slipstream_rate: 4.03, submit_fee_rate: 1 }), 4030n);
+  assert.equal(minerRate({ slipstream_rate: 1, submit_fee_rate: 2.5 }), 2500n);
+  assert.equal(minerRate({ slipstream_rate: 0.5, submit_fee_rate: 0 }), 1000n);
+  // MARA charges a multiple of the market rate, so the market rate alone is too low.
+  assert.equal(minerRate({ slipstream_rate: 12, submit_fee_rate: 2, market_rate: 6 }), 12_000n);
+  for (const slipstream_rate of [undefined, 0, -1, NaN])
+    assert.throws(() => minerFloor({ slipstream_rate, submit_fee_rate: 2, market_rate: 6 }), /Invalid miner fee floor/);
   assert.equal(feeRateText(4030n), "4.03");
   assert.equal(feeRateText(2000n), "2");
 });
@@ -282,11 +286,16 @@ test("a refused deposit is shown on the deposit screen", () => {
   assert.match(s.detail ?? "", /wasn't accepted \(fee too low\)/);
 });
 
+test("a refund pays the market rate, not MARA's", () => {
+  assert.equal(refundRate({ slipstream_rate: 12, submit_fee_rate: 2, market_rate: 6 }), 6_000n);
+  assert.equal(refundRate({ slipstream_rate: 2, submit_fee_rate: 2, market_rate: 1 }), 2_000n);
+});
+
 test("a deposit pays MARA twice its minimum", async () => {
   const { depositRate } = await import("../src/qsb/ledgerBackend.ts");
-  assert.equal(depositRate(minerRate({ submit_fee_rate: 2 })), 4_000n);
-  assert.equal(depositRate(minerRate({ submit_fee_rate: 2, market_rate: 3 })), 6_000n);
-  assert.equal(depositRate(minerRate({ submit_fee_rate: 0.5 })), 2_000n);
+  assert.equal(depositRate(minerRate({ slipstream_rate: 2, submit_fee_rate: 2 })), 4_000n);
+  assert.equal(depositRate(minerRate({ slipstream_rate: 3, submit_fee_rate: 2, market_rate: 1.5 })), 6_000n);
+  assert.equal(depositRate(minerRate({ slipstream_rate: 0.5, submit_fee_rate: 0.5 })), 2_000n);
 });
 
 test("a deposit must leave a vault that can pay its withdrawal fee", async () => {
@@ -379,7 +388,7 @@ function flow(setup: {
   record?: { state?: "allocated" | "exposed" | "unknown"; funding?: { txid: Uint8Array; vout: number; value: bigint } | null };
   vault?: Record<string, unknown> | null;
   job?: Record<string, unknown> | null;
-  rates?: { submit_fee_rate: number; market_rate?: number };
+  rates?: { slipstream_rate: number; submit_fee_rate: number; market_rate?: number };
   utxos?: { txid: string; vout: number; value: string }[];
   status?: Record<string, unknown>;
   /** What QSB's deposit-status check answers for the vault (deposits.status). */
@@ -514,7 +523,7 @@ function flow(setup: {
           return o.signer.address === nextAddress ? [] : setup.utxos ?? [];
         },
         async rates() {
-          return setup.rates ?? { submit_fee_rate: 5 };
+          return setup.rates ?? { slipstream_rate: 5, submit_fee_rate: 5 };
         },
         vaults: {
           async list() {
@@ -645,7 +654,7 @@ test("H2: a saved intent is resumed with the vault only, never with a new destin
 });
 
 test("a new withdrawal is quoted at the margin rate, after the funding check", async () => {
-  const f = flow({ job: null, rates: { submit_fee_rate: 5 } });
+  const f = flow({ job: null, rates: { slipstream_rate: 5, submit_fee_rate: 5 } });
   const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
   assert.deepEqual(quote, { destination: DESTINATION, feeSats: 16_830n, payoutSats: 483_170n });
   assert.equal(f.map.get(f.journalKey), undefined);
@@ -656,10 +665,10 @@ test("a new withdrawal is quoted at the margin rate, after the funding check", a
 });
 
 test("a higher fee floor requires review of a fresh quote before starting a search", async () => {
-  const rates = { submit_fee_rate: 5 };
+  const rates = { slipstream_rate: 5, submit_fee_rate: 5 };
   const f = flow({ rates });
   const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
-  rates.submit_fee_rate = 12;
+  rates.slipstream_rate = 12;
   await assert.rejects(f.backend.withdraw(quote, quiet), /minimum network fee rose/);
   assert.deepEqual(f.log, []);
   assert.equal(f.map.get(f.journalKey), undefined);
@@ -711,7 +720,7 @@ test("H2: a failed withdrawal isn't restarted: it needs the operator", async () 
 
 test("M2: below MARA's floor, the Ledger is never asked and the screen waits for fees", async () => {
   const m = manifestFor(3_000n);
-  const f = flow({ job: { status: "awaiting_authorization", manifest: m, manifestHash: hashOf(schemaOrderedJson(m)) }, rates: { submit_fee_rate: 5 } });
+  const f = flow({ job: { status: "awaiting_authorization", manifest: m, manifestHash: hashOf(schemaOrderedJson(m)) }, rates: { slipstream_rate: 5, submit_fee_rate: 1, market_rate: 1 } });
   f.map.set(f.journalKey, schemaOrderedJson(m));
   assert.equal((await f.backend.snapshot(quiet)).vault!.step, "waiting-for-fees");
   await assert.rejects(f.backend.finishWithdrawal(quiet), /fees drop/);
@@ -942,7 +951,7 @@ test("a refund to the deposit address or a bad address never reaches the Ledger"
 
 test("a refund is signed on the Ledger, verified, broadcast, and shown until it confirms", async () => {
   const { utxos, previous } = depositOutputs([30_000n, 80_000n]);
-  const f = flow({ job: null, utxos, previous, rates: { submit_fee_rate: 1, market_rate: 3.5 } });
+  const f = flow({ job: null, utxos, previous, rates: { slipstream_rate: 7, submit_fee_rate: 1, market_rate: 3.5 } });
   const { txid } = await f.backend.refund(P2TR_DESTINATION, quiet);
   assert.ok(f.hints.includes("Check the address and amount on your Ledger, then approve."));
   assert.equal(f.refundCalls.length, 1);

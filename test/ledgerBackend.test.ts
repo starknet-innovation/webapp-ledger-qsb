@@ -12,7 +12,7 @@ const { feeRateText, localJournal, localPendingDeposits, minerFloor, minerRate, 
   "../src/qsb/ledgerBackend.ts"
 );
 const { shellLock } = await import("../src/qsb/deviceVault.ts");
-const { Plain } = await import("../src/ledger/session.ts");
+const { Plain, PqbStatusError } = await import("../src/ledger/session.ts");
 
 const SCRIPT_LEN = shellLock().script.length;
 const opts = { allowUnknownInputs: true, allowUnknownOutputs: true };
@@ -1047,4 +1047,23 @@ test("a mined deposit is checked with QSB, which then records it as confirmed", 
   const confirmed = flow({ job: null });
   await confirmed.backend.snapshot(quiet);
   assert.ok(!confirmed.log.some((l) => l.startsWith("status")), "a confirmed vault isn't checked again");
+});
+
+test("an error this page doesn't recognise is shown with its cause", async () => {
+  const { plain } = await import("../src/qsb/ledgerBackend.ts");
+  const { ApiRequestError } = await import("@starknet-innovation/qsb-sdk");
+  const show = (error: unknown) => plain(error, "It didn't work.").message;
+  assert.equal(show(new Error("Wallet changed the transaction.")), "It didn't work. Details: Wallet changed the transaction.");
+  assert.equal(show(new ApiRequestError("Chain unavailable.", 503, "chain_unavailable")), "It didn't work. Details: Chain unavailable. (HTTP 503, chain_unavailable)");
+  // The Ledger kit's errors aren't Error instances.
+  assert.equal(show({ _tag: "DeviceDisconnected", originalError: new Error("device closed") }), "It didn't work. Details: DeviceDisconnected: device closed");
+  assert.equal(show(new PqbStatusError(0xb007)), "It didn't work. Details: QSB app refused the command: 0xb007 (UNSUPPORTED_LAYOUT)");
+  assert.equal(show(undefined), "It didn't work.");
+  assert.ok(show(new Error("x".repeat(5000))).length < 400);
+  // Known errors keep their own words, and the original stays as the cause.
+  assert.match(show(new PqbStatusError(0x6901)), /^Dismiss the status screen/);
+  assert.match(show(new PqbStatusError(0x5515)), /^Your Ledger is locked/);
+  assert.equal(show(new Plain("Already plain.")), "Already plain.");
+  const cause = new Error("why");
+  assert.equal(plain(cause, "It didn't work.").cause, cause);
 });

@@ -680,8 +680,31 @@ const VAULT_REFUSED: Record<string, string> = {
 const FEES_TOO_HIGH =
   "Network fees are higher right now than this withdrawal pays, so it can't be sent yet. It can be sent once fees drop; this page checks by itself. Your bitcoin is safe in the vault, and nothing was asked of your Ledger.";
 
-/** A Plain error for anything that went wrong, with the original kept as `cause`. */
-function plain(error: unknown, fallback: string): Plain {
+/** What an unrecognised error says about itself: its message, and the service's status and code. */
+function details(error: unknown): string {
+  // The Ledger kit rejects with tagged objects that aren't Errors.
+  const e = (typeof error === "object" && error !== null ? error : { message: error }) as {
+    _tag?: unknown; message?: unknown; originalError?: { message?: unknown };
+  };
+  const said = [...new Set([e._tag, e.message, e.originalError?.message])]
+    .filter((x): x is string => typeof x === "string" && x.trim() !== "")
+    .join(": ");
+  const answer = error instanceof ApiRequestError ? `HTTP ${error.status}${error.code ? `, ${error.code}` : ""}` : "";
+  const all = [said, answer && `(${answer})`].filter(Boolean).join(" ").replace(/\s+/g, " ");
+  return all.length > 300 ? `${all.slice(0, 299)}…` : all;
+}
+
+/** What the Ledger app's refusal means for the user, where there is something they can do. */
+const DEVICE_REFUSED: Record<number, string> = {
+  0x5515: "Your Ledger is locked. Unlock it, open the QSB app and try again.",
+  0x6901: "Dismiss the status screen on your Ledger, then try again.",
+};
+
+/**
+ * A Plain error for anything that went wrong, with the original kept as `cause`. An error this page
+ * doesn't recognise is shown after the fallback, so the user can report it.
+ */
+export function plain(error: unknown, fallback: string): Plain {
   if (error instanceof Plain) return error;
   if (error instanceof ApiRequestError) {
     if (error.code && VAULT_REFUSED[error.code]) return new Plain(VAULT_REFUSED[error.code], { cause: error });
@@ -691,6 +714,8 @@ function plain(error: unknown, fallback: string): Plain {
     if (error.status === 403) return new Plain("QSB isn't open to this vault right now. Try again later.", { cause: error });
     if (error.status === 429) return new Plain("QSB is busy. Try again in a minute.", { cause: error });
   }
+  if (error instanceof PqbStatusError && DEVICE_REFUSED[error.statusWord])
+    return new Plain(DEVICE_REFUSED[error.statusWord], { cause: error });
   const message = error instanceof Error ? error.message : "";
   if (error instanceof TypeError && /fetch|network|load/i.test(message))
     return new Plain("Couldn't reach QSB. Check your internet connection and try again.", { cause: error });
@@ -709,7 +734,8 @@ function plain(error: unknown, fallback: string): Plain {
   if (/switched off|disabled/i.test(message)) return new Plain("QSB isn't taking transactions right now. Try again later.", { cause: error });
   if (/submission to MARA isn't confirmed/i.test(message))
     return new Plain("Your deposit is signed, but QSB couldn't confirm it was sent. Try again: the same deposit is resent.", { cause: error });
-  return new Plain(fallback, { cause: error });
+  const more = details(error);
+  return new Plain(more ? `${fallback} Details: ${more}` : fallback, { cause: error });
 }
 
 // ---- The backend. ----

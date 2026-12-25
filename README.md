@@ -193,7 +193,8 @@ Other safeguards, from an independent review of this flow:
 
 - **Minimum deposit:** a vault must be able to pay its own withdrawal fee later, at five times
   today's rate and at least 20 sat/vB.
-- **Fees:** vault transactions go to MARA alone, and each pays at least twice MARA's minimum rate,
+- **Fees:** MARA's minimum is the higher of the Slipstream rate and the floor it quotes, as in the SDK.
+  Vault transactions go to MARA alone, and each pays at least twice that minimum rate,
   since MARA skips a transaction at its bare minimum whenever its block fills with better-paying
   ones. A deposit pays exactly twice; a withdrawal pays twice, or the minimum plus 2 sat/vB when
   that's more (it waits hours for its search and can't be bumped). Only a vault too small for that
@@ -210,7 +211,7 @@ Other safeguards, from an independent review of this flow:
   the deposit, sent late, or the user changed their mind before depositing) can be sent to another
   address. The Ledger signs it with the refund kind of SIGN_DEPOSIT and shows the address and amount.
   The QSB service relays vault deposits only, so a refund is broadcast through mempool.space's public
-  API (`VITE_BROADCAST_URL` to change it). No refund is offered while a deposit is pending, because it
+  API (`VITE_BROADCAST_URL` to change it) and pays the market rate. No refund is offered while a deposit is pending, because it
   would spend that deposit's inputs.
 
 Not handled yet: approvals on the touch Ledgers in tests.

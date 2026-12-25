@@ -120,18 +120,35 @@ export function minimumDeposit(vaultScriptLength: number, milliSatPerVb: bigint,
   return withdrawalReserve(milliSatPerVb) + sweepQuote(Array<bigint>(n).fill(0n), vaultScriptLength, depositRate(milliSatPerVb)).fee;
 }
 
-/** MARA's minimum exactly as the SDK checks it (ceilMilliSatPerVb(minerMinimumRate)), in millisat/vB. */
-export function minerFloor(rates: { submit_fee_rate: number; market_rate?: number }): bigint {
-  const floor = rates.submit_fee_rate;
-  const market = rates.market_rate;
-  if (!Number.isFinite(floor) || floor < 0) throw new Error("Invalid miner fee floor.");
-  const satPerVb = typeof market === "number" && Number.isFinite(market) && market > floor ? market : floor;
-  return BigInt(Math.ceil(Math.round(satPerVb * 1e6) / 1e3));
+/** The rates the QSB service quotes, in sat/vB (GET /v1/rates). */
+export type MinerRates = { slipstream_rate?: number; submit_fee_rate: number; market_rate?: number };
+
+const ceilMilliSat = (satPerVb: number) => BigInt(Math.ceil(Math.round(satPerVb * 1e6) / 1e3));
+
+/**
+ * MARA's minimum exactly as the SDK checks it (ceilMilliSatPerVb(minerMinimumRate)), in millisat/vB:
+ * the higher of its Slipstream rate and its absolute floor. The market rate isn't a minimum for MARA,
+ * which charges a multiple of it. A quote without a Slipstream rate is refused, as the SDK refuses it,
+ * so the Ledger is never asked to approve a fee the SDK then won't send.
+ */
+export function minerFloor(rates: MinerRates): bigint {
+  const { slipstream_rate: rate, submit_fee_rate: floor } = rates;
+  if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0 || !Number.isFinite(floor) || floor < 0)
+    throw new Error("Invalid miner fee floor.");
+  return ceilMilliSat(Math.max(rate, floor));
 }
 
 /** MARA's minimum (the SDK's minerMinimumRate), in millisatoshis per vB rounded up, at least 1 sat/vB. */
-export function minerRate(rates: { submit_fee_rate: number; market_rate?: number }): bigint {
+export function minerRate(rates: MinerRates): bigint {
   const rate = minerFloor(rates);
+  return rate < 1000n ? 1000n : rate;
+}
+
+/** The rate a refund pays: it's broadcast to the public network, not sent to MARA, so the market rate applies. */
+export function refundRate(rates: MinerRates): bigint {
+  const { submit_fee_rate: floor, market_rate: market } = rates;
+  if (!Number.isFinite(floor) || floor < 0) throw new Error("Invalid network fee rate.");
+  const rate = ceilMilliSat(typeof market === "number" && Number.isFinite(market) && market > floor ? market : floor);
   return rate < 1000n ? 1000n : rate;
 }
 
@@ -1197,7 +1214,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           step === "depositing" || step === "deposit-retry" || !rates
             ? []
             : refundableUtxos(utxos, [...(waiting ? spentBy(waiting.rawTxHex) : []), ...(job?.manifest.helper ? [job.manifest.helper] : [])]);
-        const refundQuoted = refundable.length ? refundQuote(refundable.map((u) => BigInt(u.value)), LONGEST_REFUND_SCRIPT, minerRate(rates!)) : undefined;
+        const refundQuoted = refundable.length ? refundQuote(refundable.map((u) => BigInt(u.value)), LONGEST_REFUND_SCRIPT, refundRate(rates!)) : undefined;
         const refundableSats = refundQuoted && refundQuoted.amount >= DUST ? refundQuoted.total : undefined;
         const view: VaultView = {
           v: c.v,
@@ -1479,7 +1496,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           const quote = refundQuote(
             inputs.map((u) => BigInt(u.value)),
             script.length,
-            minerRate(await withClient(c, (q) => q.rates())),
+            refundRate(await withClient(c, (q) => q.rates())),
           );
           if (quote.amount < DUST) throw new Plain("There's too little at the deposit address to pay the network fee and send it back.");
           const previous: { raw: Uint8Array; amount: bigint }[] = [];

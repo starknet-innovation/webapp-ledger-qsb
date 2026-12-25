@@ -171,7 +171,7 @@ test("the webapp can look up a vault on a Ledger with no vault history", async (
     client: () => ({
       vaults: { list: async () => ({ vaults: [serviceVault] }) },
       utxos: async () => [],
-      rates: async () => ({ submit_fee_rate: 1 }),
+      rates: async () => ({ slipstream_rate: 1, submit_fee_rate: 1 }),
     }) as never,
   });
   const quiet = () => {};

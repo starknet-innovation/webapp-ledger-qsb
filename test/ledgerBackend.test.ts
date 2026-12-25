@@ -407,6 +407,8 @@ function flow(setup: {
   allocate?: "ok" | "response-lost";
   restored?: boolean;
   spent?: boolean;
+  /** This site may not store data in the browser. */
+  storageBlocked?: boolean;
   resendable?: boolean;
   resubmitFails?: number;
   changeManifest?: boolean;
@@ -523,7 +525,7 @@ function flow(setup: {
   const backend = ledgerBackend(device as never, {
     api: "https://qsb.test",
     broadcastUrl: BROADCAST_URL,
-    storage,
+    storage: setup.storageBlocked ? () => undefined : storage,
     fetch,
     persist: () => void persisted++,
     client: (o) => {
@@ -873,6 +875,13 @@ test("a vault whose signed deposit was refused offers its bitcoin back, not anot
   f.map.set(`qsb-journal:${depositKey(hex.encode(SCRIPT_HASH))}`, JSON.stringify(DEPOSIT));
   const view = (await f.backend.snapshot(quiet)).vault!;
   assert.equal(view.step, "deposit-closed");
+  assert.equal(view.refundableSats, 500_000n);
+});
+
+test("a vault still opens, with its refund, when the browser stores nothing", async () => {
+  const f = flow({ storageBlocked: true, vault: { status: "unfunded", funding: undefined }, utxos: [{ txid: "aa".repeat(32), vout: 0, value: "500000" }] });
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.step, "ready-to-deposit");
   assert.equal(view.refundableSats, 500_000n);
 });
 

@@ -201,8 +201,9 @@ Other safeguards, from an independent review of this flow:
   that's more (it waits hours for its search and can't be bumped). Only a vault too small for that
   fee withdraws at the minimum. If fees rise above a finished search's fee anyway, the page waits
   and doesn't ask the Ledger to approve something the miner would refuse.
-- **One deposit:** the SDK records a signed deposit before it is sent, and never signs another for the
-  same vault. If the miner refuses it, the page offers a new vault and sending the bitcoin back.
+- **One deposit:** the SDK records a signed deposit in this browser before it is sent, and never signs
+  another for the same vault there. If the miner refuses it, the page offers a new vault and sending the
+  bitcoin back.
 - **Funding check:** before a paid search and before the Ledger approves, the Ledger's recorded
   funding must match the service's. The page also gives the Ledger's record to the SDK, which only
   withdraws that output.

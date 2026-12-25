@@ -732,7 +732,7 @@ const SDK_ERRORS: Partial<Record<QsbErrorCode, string>> = {
   deposit_refused: `QSB can't take a deposit into this vault. Don't approve or send another one for it. One that was already sent may still confirm. ${CONTACT}`,
   deposit_recorded: "A deposit into this vault was already signed, so it can't take another. Create a new vault for this bitcoin.",
   funding_unrecorded: `Neither your Ledger nor this browser has a record of this vault's deposit. Nothing was started. ${SAFE} ${CONTACT}`,
-  funding_mismatch: `The deposit QSB has for this vault isn't the one on record here or on your Ledger. Nothing was started. ${SAFE} ${CONTACT}`,
+  funding_mismatch: `This browser recorded another deposit for this vault than the one QSB has. Nothing was started. ${SAFE} If you made the deposit from another browser, withdraw from that one. Otherwise contact QSB's operator.`,
   withdrawal_signature_required: `QSB is set to ask for a signature this page can't make before starting a withdrawal from this vault. Nothing was started. ${CONTACT}`,
   withdrawal_intent_elsewhere: `This browser's saved withdrawal belongs to another QSB record of this vault. Nothing was changed. ${CONTACT}`,
   withdrawal_exists: "QSB already has a withdrawal from this vault, so it can't be cancelled or replaced. This page follows that one.",
@@ -1116,6 +1116,15 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
     }
   };
 
+  /** True when this browser's journal records a deposit for the vault (false when storage can't be read). */
+  const depositRecorded = async (vault: PublicVault) => {
+    try {
+      return (await journal.get(depositKey(vault.scriptHash))) !== undefined;
+    } catch {
+      return false;
+    }
+  };
+
   /** Stops before any paid search or Ledger approval when the Ledger recorded another deposit. */
   const assertFunding = (c: Current, vault: PublicVault) => {
     if (fundingDiffers(c.record, vault.funding))
@@ -1285,7 +1294,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           sweepableSats,
           minimumSats,
           depositRejected: current ? rejected.get(current.id) : undefined,
-          depositRecorded: !!current && !funded && (await journal.get(depositKey(current.scriptHash))) !== undefined,
+          depositRecorded: !!current && !funded && (await depositRecorded(current)),
           job,
           savedIntent: intent !== undefined,
           fundingMismatch: !!current && funded && fundingDiffers(c.record, current.funding),

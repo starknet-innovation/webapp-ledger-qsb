@@ -332,20 +332,39 @@ export function jobFailure(error: string | undefined): string {
   return `${why} ${SAFE} It can't be restarted from this page. ${OPERATOR}`;
 }
 
-/** Pauses an owner may lift with withdrawals.resume. Anything else needs the operator (runbook). */
-const OWNER_RESUMABLE = ["Mainnet disabled by deployment.", "Wallet is not allowed by deployment configuration."];
+/**
+ * Pauses an owner may lift with withdrawals.resume (qsb-app src/lib/withdrawal-machine.ts). For all of
+ * these QSB stopped before sending the next GPU work. Anything else needs the operator (runbook),
+ * including a stop the API would let the owner resume by paying for the same range again.
+ */
+const OWNER_RESUMABLE: { reason: string; detail: string }[] = [
+  { reason: "Mainnet disabled by deployment.", detail: `QSB has paused withdrawals for now. ${SAFE} Once QSB is back, continue the search.` },
+  { reason: "Wallet is not allowed by deployment configuration.", detail: `QSB isn't taking withdrawals from this vault right now. ${SAFE} Try to continue later.` },
+  {
+    reason: "Compute provider configuration or GPU price unconfirmed; nothing was submitted. Resume reads them again.",
+    detail: `QSB couldn't confirm its GPU provider's settings or price, so it sent no new GPU work. ${SAFE} Once QSB has fixed this, continue the search.`,
+  },
+  {
+    reason: "Solver contract or compute provider configuration unconfirmed; nothing was submitted. Resume after correcting it.",
+    detail: `QSB couldn't confirm its search setup, so it sent no new GPU work. ${SAFE} Once QSB has fixed this, continue the search.`,
+  },
+  {
+    reason: "Chain provider unavailable. Resume after checking the provider.",
+    detail: `QSB couldn't read the Bitcoin network. ${SAFE} Try to continue in a few minutes.`,
+  },
+];
 
 /** A paused withdrawal: whether the owner can continue it, and why it stopped. */
 export function jobPause(error: string | undefined): { canResume: boolean; detail: string } {
-  let rest = (error ?? "").trim();
-  for (const reason of OWNER_RESUMABLE) rest = rest.replace(reason, "").trim();
-  if (rest)
-    return { canResume: false, detail: `The search stopped and needs QSB's operator before it can go on. ${SAFE} Nothing is needed from you now.` };
-  if (error?.includes(OWNER_RESUMABLE[0]))
-    return { canResume: true, detail: `QSB has paused withdrawals for now. ${SAFE} Once QSB is back, continue the search.` };
-  if (error?.includes(OWNER_RESUMABLE[1]))
-    return { canResume: true, detail: `QSB isn't taking withdrawals from this vault right now. ${SAFE} Try to continue later.` };
-  return { canResume: true, detail: `The search is paused. ${SAFE} Continue it when you're ready.` };
+  const all = (error ?? "").replace(/\s+/g, " ").trim();
+  let rest = all;
+  for (const { reason } of OWNER_RESUMABLE) rest = rest.replace(reason, "").trim();
+  if (rest) {
+    const said = all.length > 300 ? `${all.slice(0, 299)}…` : all;
+    return { canResume: false, detail: `The search stopped and needs QSB's operator before it can go on. ${SAFE} Nothing is needed from you now. Details: ${said}` };
+  }
+  const known = OWNER_RESUMABLE.find(({ reason }) => all.includes(reason));
+  return { canResume: true, detail: known?.detail ?? `The search is paused. ${SAFE} Continue it when you're ready.` };
 }
 
 export type StepInput = {

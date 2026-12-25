@@ -173,7 +173,7 @@ withdrawals and eligible refunds of existing bitcoin. It does not accept a new s
 | --- | --- | --- |
 | Create | ALLOCATE (the first time, it asks whether this seed held vaults before), then allow exporting the menu points | Sign in as the vault's deposit address (SIGN_IN), then `vaults.create` with the vault's public descriptor |
 | Deposit | The user sends bitcoin to the vault's own deposit address; the device signs one sweep of all of it into the vault (SIGN_DEPOSIT) | `deposits.prepare` (no change) and `deposits.submit`, relayed to the miner |
-| Withdraw | After the search, WITHDRAW: the device rebuilds the one-input transaction, shows destination, amount and fee, records the disclosure, then releases it | `withdrawals.create` without a helper, the GPU search, then `assemble` and `submit` |
+| Withdraw | After the search, WITHDRAW: the device rebuilds the one-input transaction, shows destination, amount and fee, records the disclosure, then releases it | `withdrawals.create` without a helper (or `withdrawals.cancel` for one QSB never received), the GPU search, then `assemble` and `submit` |
 
 [src/qsb/deviceVault.ts](src/qsb/deviceVault.ts) is the custody side. It follows app-qsb's Python
 adapter: the vault's structure comes from pqb's public research lock of the same construction (`v1`)
@@ -187,7 +187,11 @@ The SDK's one-time journal and pending deposits live in this browser's `localSto
 asks the browser to keep it). That isn't the durable store shared by every device that the SDK asks
 for. If it's lost, the page rebuilds the withdrawal's journal entry from the service's job, but only
 when its hash matches exactly, its funding is the vault's, and the Ledger's record agrees; the user
-then confirms the destination. The Ledger itself refuses a second, different disclosure for a vault.
+then confirms the destination. If QSB never received a saved withdrawal, **Cancel this withdrawal**
+releases it once QSB confirms that it doesn't have it and never will; another can then start with a
+new address and fee. A saved withdrawal QSB never received is released the same way before the page
+takes up one started in another browser. The Ledger itself refuses a second, different disclosure for
+a vault.
 
 Other safeguards, from an independent review of this flow:
 

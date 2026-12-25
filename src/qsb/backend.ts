@@ -22,7 +22,7 @@ export type VaultStep =
   | "in-vault"
   /**
    * This browser saved a withdrawal to `destination`, but QSB never received it (cut off): start
-   * that same one (the SDK only resumes a saved withdrawal unchanged).
+   * that same one (the SDK only resumes a saved withdrawal unchanged), or cancel it.
    */
   | "withdrawal-not-started"
   /** A withdrawal's search is running (hours). */
@@ -71,8 +71,11 @@ export type VaultView = {
   detail?: string;
   /** "paused": the user can continue the search (Backend.resumeWithdrawal). */
   canResume?: boolean;
-  /** "ready-to-approve": the withdrawal was started in another browser; ask the user to check the address. */
-  fromElsewhere?: boolean;
+  /**
+   * "ready-to-approve": the withdrawal was started in another browser; ask the user to check the
+   * address. This is its hash, for `finishWithdrawal`.
+   */
+  fromElsewhere?: string;
   /**
    * Confirmed sats still at the deposit address after the deposit confirmed (arrived later, or
    * beyond what one sweep takes). Not in the vault, and this page can't move them yet.
@@ -129,10 +132,18 @@ export interface Backend {
   quoteWithdrawal(destination: string, say: Say): Promise<WithdrawalQuote>;
   /** Starts the search for the quote the user reviewed. */
   withdraw(quote: WithdrawalQuote, say: Say): Promise<void>;
+  /**
+   * "withdrawal-not-started": drops the saved withdrawal, so another can start with a new address
+   * and fee. Refused when QSB has the withdrawal after all; the next snapshot then shows it.
+   */
+  cancelWithdrawal(say: Say): Promise<void>;
   /** Continues a paused search, when `canResume`. */
   resumeWithdrawal(say: Say): Promise<void>;
-  /** Once the search is done: approve on the Ledger, then send. */
-  finishWithdrawal(say: Say): Promise<void>;
+  /**
+   * Once the search is done: approve on the Ledger, then send. `fromElsewhere` is the one of the
+   * view the user approved from: a withdrawal started in another browser goes on only if it is that one.
+   */
+  finishWithdrawal(say: Say, fromElsewhere?: string): Promise<void>;
   /**
    * Sends everything refundable at the deposit address (see `refundableSats`), minus the network
    * fee, to `destination`, after the user approves it on the Ledger. The bitcoin never enters the

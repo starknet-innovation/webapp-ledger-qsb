@@ -613,6 +613,7 @@ function StepScreen(props: VaultScreenProps) {
           fixedDestination={vault.step === "withdrawal-not-started" ? vault.destination : undefined}
           onQuote={(destination, onReady) => act(async (say) => onReady(await backend.quoteWithdrawal(destination, say)))}
           onConfirm={(quote) => act((say) => backend.withdraw(quote, say))}
+          onCancel={() => act((say) => backend.cancelWithdrawal(say))}
         >
           {feedback}
         </Withdraw>
@@ -684,7 +685,7 @@ function StepScreen(props: VaultScreenProps) {
           )}
           <p>Approve it on your Ledger to send your bitcoin to:</p>
           {vault.destination && <Mono>{vault.destination}</Mono>}
-          <button className="primary" disabled={busy} onClick={() => act((say) => backend.finishWithdrawal(say))}>
+          <button className="primary" disabled={busy} onClick={() => act((say) => backend.finishWithdrawal(say, vault.fromElsewhere))}>
             {busy ? "Waiting for your Ledger…" : "Approve on Ledger"}
           </button>
           {feedback}
@@ -774,6 +775,8 @@ function Withdraw(props: {
   fixedDestination?: string;
   onQuote: (destination: string, onReady: (quote: WithdrawalQuote) => void) => void;
   onConfirm: (quote: WithdrawalQuote) => void;
+  /** Drops the saved withdrawal (`fixedDestination`). */
+  onCancel: () => void;
   children: ReactNode;
 }) {
   const [destination, setDestination] = useState("");
@@ -816,7 +819,7 @@ function Withdraw(props: {
       <h1>{props.sats !== undefined ? `${btc(props.sats)} is in your vault` : "Your bitcoin is in your vault"}</h1>
       {props.fixedDestination ? (
         <>
-          <p>Your saved withdrawal destination</p>
+          <p>You have a saved withdrawal that hasn't started, to this address:</p>
           <Mono>{props.fixedDestination}</Mono>
         </>
       ) : (
@@ -836,10 +839,20 @@ function Withdraw(props: {
         </>
       )}
       {problem && <p className="error">{problem}</p>}
-      <button className="primary" disabled={props.busy}>
-        {props.busy ? "Checking…" : "Review withdrawal"}
-      </button>
+      <div className="vault-actions">
+        <button className="primary" disabled={props.busy}>
+          {props.busy ? "Checking…" : "Review withdrawal"}
+        </button>
+        {props.fixedDestination && (
+          <button type="button" className="secondary" disabled={props.busy} onClick={props.onCancel}>
+            Cancel this withdrawal
+          </button>
+        )}
+      </div>
       {props.children}
+      {props.fixedDestination && (
+        <p className="small">Cancel it to choose another address or get a new fee. Your bitcoin stays in the vault.</p>
+      )}
     </form>
   );
 }

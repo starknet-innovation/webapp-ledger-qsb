@@ -1,7 +1,8 @@
 // A simulated Ledger and QSB service (add ?demo to the address). No device, no network, no bitcoin.
 // Other screens: ?demo=fail (the withdrawal needs the operator), ?demo=pause (the search pauses),
 // ?demo=fees (fees rose before approval), ?demo=uncertain (the send is being checked),
-// ?demo=leftover (bitcoin left at the deposit address), ?demo=underfunded (below the sweep minimum).
+// ?demo=unsent (QSB never got the withdrawal), ?demo=leftover (bitcoin left at the deposit address),
+// ?demo=underfunded (below the sweep minimum).
 import type { Device, Say } from "../ledger/device";
 import type { Backend, VaultView } from "./backend";
 
@@ -57,6 +58,7 @@ export function demoBackend(): Backend {
   let failNext = variant === "fail";
   let pauseNext = variant === "pause";
   let feesNext = variant === "fees";
+  let unsentNext = variant === "unsent";
 
   /** A Ledger approval: the hint stays up while the "user" reads the screen. */
   const approve = async (say: Say, hint = "Check the details on your Ledger, then approve.") => {
@@ -126,6 +128,11 @@ export function demoBackend(): Backend {
     async withdraw({ destination }) {
       const current = vault();
       await wait(600);
+      if (unsentNext) {
+        unsentNext = false;
+        Object.assign(current, { step: "withdrawal-not-started", destination });
+        throw new Error("QSB didn't confirm that the withdrawal started. If this page still offers to start it, review it again or cancel it. Both are safe.");
+      }
       Object.assign(current, { step: "searching", destination, detail: undefined, txid: DEPOSIT_TXID, reference: "3f1c2a9e-demo" });
       if (failNext) {
         failNext = false;
@@ -142,6 +149,11 @@ export function demoBackend(): Backend {
         later(6000, current, { step: "waiting-for-fees" });
         setTimeout(() => current.step === "waiting-for-fees" && Object.assign(current, { step: "ready-to-approve" }), 14000);
       } else later(8000, current, { step: "ready-to-approve" });
+    },
+    async cancelWithdrawal() {
+      const current = vault();
+      await wait(600);
+      Object.assign(current, { step: "in-vault", destination: undefined });
     },
     async resumeWithdrawal() {
       const current = vault();

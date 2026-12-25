@@ -4,7 +4,6 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "sdk": "node scripts/vendor-sdk.mjs",
     "firmware": "node scripts/build-firmware.mjs",
     "test": "node --import tsx --test test/*.test.ts",
     "test:speculos": "node scripts/speculos.mjs",
@@ -21,7 +20,7 @@
     "@noble/hashes": "^2.0.0",
     "@scure/base": "^2.4.0",
     "@scure/btc-signer": "2.4.1",
-    "@starknet-innovation/qsb-sdk": "file:vendor/starknet-innovation-qsb-sdk-0.0.0.tgz",
+    "@starknet-innovation/qsb-sdk": "https://github.com/starknet-innovation/qsb-app/releases/download/sdk-v0.1.0-rc.2/starknet-innovation-qsb-sdk-0.1.0-rc.2.tgz",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "rxjs": "^7.8.2",

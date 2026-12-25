@@ -13,12 +13,9 @@ removed with `ledgerctl delete PQB`.
 
 ## Run
 
-The QSB SDK isn't on npm, so build it once from
-[qsb-app](https://github.com/starknet-innovation/qsb-app/tree/main/sdk) (needs the GitHub CLI):
-
-```bash
-npm run sdk
-```
+The QSB SDK isn't on npm. `package.json` pins its
+[0.1.0-rc.2 release](https://github.com/starknet-innovation/qsb-app/releases/tag/sdk-v0.1.0-rc.2) and
+`package-lock.json` pins that file's hash.
 
 ```bash
 npm install

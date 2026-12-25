@@ -14,30 +14,16 @@ concurrency:
   group: pages
   cancel-in-progress: true
 
-env:
-  # The qsb-app commit the SDK is built from. Bump it deliberately.
-  QSB_APP_REF: 29fd8686c45d7e7d4286221c2bb311e52f81e327
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: starknet-innovation/qsb-app
-          ref: ${{ env.QSB_APP_REF }}
-          path: .qsb-app
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Build the QSB SDK
-        run: node scripts/vendor-sdk.mjs .qsb-app
       - name: Install
-        # The SDK tarball is rebuilt here, so its lockfile hash is refreshed before the clean install.
-        run: |
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund ./vendor/starknet-innovation-qsb-sdk-0.0.0.tgz
-          npm ci --ignore-scripts --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Test
         run: npm test
       - name: Build the QSB Ledger app

@@ -277,7 +277,21 @@ test("a paused search: the owner continues a plain or deployment pause, the oper
     assert.equal(p.step, "paused");
     assert.equal(p.canResume, false, error);
     assert.match(p.detail ?? "", /operator/);
+    assert.ok(p.detail?.endsWith(`Details: ${error}`), "the reason is shown");
   }
+  // QSB stopped before sending GPU work: the owner continues once it is fixed.
+  const unsent = "Compute provider configuration or GPU price unconfirmed; nothing was submitted. Resume reads them again.";
+  for (const error of [
+    unsent,
+    "Solver contract or compute provider configuration unconfirmed; nothing was submitted. Resume after correcting it.",
+    "Chain provider unavailable. Resume after checking the provider.",
+  ]) {
+    assert.equal(paused(error).canResume, true, error);
+    assert.doesNotMatch(paused(error).detail ?? "", /operator/);
+  }
+  assert.equal(paused(`${unsent} Submission outcome unknown. Reconcile compute provider before resuming.`).canResume, false);
+  // These would pay for the same range again, so the operator looks first.
+  assert.equal(paused("Compute interrupted. Resume will repeat this bounded range without skipping it.").canResume, false);
 });
 
 test("a refused deposit is shown on the deposit screen", () => {

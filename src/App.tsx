@@ -223,8 +223,15 @@ function Vault({ backend }: { backend: Backend }) {
 
   useEffect(() => {
     void refresh();
-    const timer = setInterval(() => !working.current && void refresh(), config.demo ? 2000 : 20000);
-    return () => clearInterval(timer);
+    // Each read makes QSB ask its Bitcoin data provider, which limits how often it answers. A hidden
+    // tab doesn't read; it catches up when shown again.
+    const check = () => !working.current && !document.hidden && void refresh();
+    const timer = setInterval(check, config.demo ? 2000 : 60000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
   }, [refresh]);
 
   const act = async (work: (say: Say) => Promise<void>, changesVault = false) => {

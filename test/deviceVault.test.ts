@@ -21,6 +21,7 @@ const d = full.detail;
 const menus = [d.menu!, d.rmenu[0]!, d.rmenu[1]!];
 const commitments = [...d.comm, ...d.menu!.comm, ...d.rmenu[0]!.comm, ...d.rmenu[1]!.comm, d.cosig.h160];
 
+const fullStages = stagesFromLock(full);
 /** Answers like the PQB Ledger app for vault 7 of this seed. */
 const device = {
   async getCommitments() {
@@ -36,7 +37,7 @@ const device = {
     return menus[stage].r;
   },
   async getMenuPoints(_v: number, stage: number, variant: number) {
-    const st = stagesFromLock(full)[stage];
+    const st = fullStages[stage];
     const found = st.menuR!.variants.find((x) => ((x.add_n ? 2 : 0) | (x.odd ? 1 : 0)) === variant)!;
     return found.points.map((p) => secp256k1.Point.fromHex(p).toBytes(true));
   },
@@ -138,4 +139,56 @@ test("a co-signature over another transaction is refused", async () => {
     () => assembleDisclosed(vault, tx, { pinNonce: 1n, selection: [round0, round1], menuPick: { pin: 0, "0": 0, "1": 0 }, hashPick: {}, puzzleKeys: {}, complete: true, stages: 3 }, picks, disclosure),
     /co-signature/,
   );
+});
+
+test("QSB's copy of a vault must be the Ledger's own before the Ledger is asked for anything", async () => {
+  process.env.QSB_NETWORK ??= "mainnet";
+  const { ledgerBackend, descriptorKey } = await import("../src/qsb/ledgerBackend.ts");
+  const honest = qsbAppPublicState(full);
+  const { stages, ...rest } = JSON.parse(honest);
+  const changed = structuredClone(stages);
+  changed[1].menu.variants[0].points[3] = changed[1].menu.variants[0].points[4];
+  const otherInverse = structuredClone(stages);
+  otherInverse[0].menu.r_inv = "2";
+
+  const open = async (map = new Map<string, string>()) => {
+    const calls = { exports: 0, withdrawals: 0 };
+    const app = {
+      ...device,
+      async getState() { return { walletId: new Uint8Array(16), namespace: 1 }; },
+      async getRecords() { return [{ v: 7, state: "allocated", root: commitmentRoot(commitments), scriptHash: sha256(full.script), funding: null }]; },
+      async getDepositAddress() { return { address: "bc1qtest", publicKey: secp256k1.getPublicKey(seed, true) }; },
+      async authorizeMenuPoints() { calls.exports++; },
+      async withdraw() { calls.withdrawals++; throw new Error("asked the Ledger"); },
+    };
+    let custody: { confirmVault(v: unknown): Promise<void>; authorizeWithdrawal(r: unknown): Promise<string> } | undefined;
+    const backend = ledgerBackend({ use: async (_h: string, _s: unknown, work: (a: unknown) => unknown) => work(app) } as never, {
+      api: "https://qsb.test", persist: () => {}, broadcastUrl: "https://broadcast.test",
+      storage: () => ({ getItem: (k) => map.get(k) ?? null, setItem: (k, v) => void map.set(k, v), removeItem: (k) => void map.delete(k) }),
+      client: (o) => ((custody = o.custody as never), {} as never),
+    });
+    await backend.snapshot(() => {}).catch(() => {});
+    return { custody: custody!, calls, map };
+  };
+  const vault = (publicStateJson: string) => ({ scriptHex: hex(full.script), publicStateJson });
+  const request = (publicStateJson: string) => ({ vault: vault(publicStateJson), solved: { manifest: {}, solution: {} } });
+
+  for (const state of [{ ...rest, stages: changed }, { ...rest, stages: otherInverse }, { ...rest, stages, policy: {} }, { ...rest, stages, round_table: [] }]) {
+    const { custody, calls, map } = await open();
+    await assert.rejects(custody.confirmVault(vault(JSON.stringify(state))), /doesn't match your Ledger/);
+    await assert.rejects(custody.authorizeWithdrawal(request(JSON.stringify(state))), /doesn't match your Ledger/);
+    assert.equal(calls.withdrawals, 0);
+    assert.equal(map.size, 0, "nothing is recorded for it");
+  }
+
+  // The Ledger's own data passes in any key order, and this browser asks for the export once.
+  const first = await open();
+  await first.custody.confirmVault(vault(JSON.stringify({ stages, ...rest })));
+  assert.equal(first.calls.exports, 1);
+  assert.ok(first.map.has(`qsb-journal:${descriptorKey(full.sha256)}`));
+  const again = await open(first.map);
+  await again.custody.confirmVault(vault(honest));
+  assert.equal(again.calls.exports, 0);
+  await assert.rejects(again.custody.authorizeWithdrawal(request(JSON.stringify({ ...rest, stages: changed }))), /doesn't match your Ledger/);
+  await assert.rejects(again.custody.authorizeWithdrawal(request(honest)), /no PQB solution/, "past the check");
 });

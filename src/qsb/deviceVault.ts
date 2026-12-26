@@ -147,6 +147,23 @@ export async function descriptorFor(app: PqbApp, vault: DeviceVault): Promise<Va
   return { config: "PQB", scriptHex: hex(vault.script), scriptHash: hex(sha256(vault.script)), publicStateJson };
 }
 
+/** JSON with every object's keys sorted, so two copies of one value have one text. */
+const sorted = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.map(sorted)
+    : value !== null && typeof value === "object"
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, sorted(v)]))
+      : value;
+
+/** SHA-256 of a descriptor's public state, whatever order its keys were written in. Undefined if it isn't JSON. */
+export function stateHash(publicStateJson: string): string | undefined {
+  try {
+    return hex(sha256(new TextEncoder().encode(JSON.stringify(sorted(JSON.parse(publicStateJson))))));
+  } catch {
+    return undefined;
+  }
+}
+
 // ---- Withdrawal: qsb-app's pqbTransaction / pqbPacket / checkPqbHit (src/lib/pqb.ts), one input only.
 
 function oneInputTransaction(m: Withdrawal, sequence: number, locktime: number): Tx {
@@ -198,6 +215,10 @@ function derRs(sig: Bytes): [bigint, bigint] {
  * The SDK's `authorizeWithdrawal` for a device-held vault: recheck the solution, have the device
  * build, show and authorize the withdrawal, verify everything it discloses, then assemble the
  * vault's scriptSig. Returns the complete transaction (the vault is its only input).
+ *
+ * The solution is only as good as the public state it is checked against, and the device's
+ * disclosure can't be taken back: the caller must first have checked `request.vault.publicStateJson`
+ * against the device (ledgerBackend's checkDescriptor).
  */
 export async function authorizeOnDevice(app: PqbApp, vault: DeviceVault, request: WithdrawalSigningRequest): Promise<string> {
   const { manifest: m, solution } = request.solved;

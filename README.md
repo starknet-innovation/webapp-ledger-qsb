@@ -2,7 +2,7 @@
 
 A small web front end for QSB quantum-safe Bitcoin vaults that works only with a Ledger.
 Three steps, one decision per screen: connect the Ledger, install the QSB app on it, then
-deposit into a vault and later withdraw. The last step works only in the demo so far.
+deposit into a vault and later withdraw.
 
 "QSB" is the brand. Vaults use the PQB scheme (QSB v2). The Ledger app is named QSB too (app-qsb
 0.3.0 and later); its device screens still say "PQB vault #n". A Ledger that had app-qsb 0.2.0, which
@@ -31,7 +31,8 @@ Settings are in [.env.example](.env.example). WebHID needs Chrome, Edge or Brave
 ## Publish
 
 Every push to `main` builds and publishes to GitHub Pages
-([workflow](.github/workflows/pages.yml)). The Pages build sets `VITE_VAULT_FLOW=on` and uses the
+([workflow](.github/workflows/pages.yml)); pull requests run the unit tests and both builds
+([workflow](.github/workflows/pull-request.yml)). The Pages build sets `VITE_VAULT_FLOW=on` and uses the
 QSB service at [qsbvault.app](https://qsbvault.app) for Ledger vault creation, deposits and
 withdrawals. Set `VITE_VAULT_FLOW=on` for the same flow in a local build. The Pages build takes
 `VITE_LEDGER_PROVIDER`, `VITE_LEDGER_INSTALL` and `VITE_LEDGER_APP_NAME` from the repository's
@@ -50,14 +51,27 @@ kit's raw APDU channel:
 - `npm run firmware` (needs Docker) builds [app-qsb](https://github.com/starknet-innovation/app-qsb)
   at a pinned commit with Ledger's builder image, pinned by digest, for Nano S Plus, Stax, Flex and
   Apex P. It writes each device's install commands and a manifest to `public/firmware/`. The Pages
-  workflow runs it on every publish.
+  workflow runs it on every publish. It fails unless the result is byte for byte the build recorded
+  in [src/ledger/firmware.json](src/ledger/firmware.json). To adopt another app-qsb commit, change
+  the script's `APP_QSB_REF`, run `npm run firmware -- --update` and review that file's change.
+- The page carries `firmware.json` in its own code and installs nothing else.
 - [src/ledger/sideload.ts](src/ledger/sideload.ts) is a port of the host side of Ledger's Python
   tool `ledgerblue` (secure-channel handshake and encryption). `npm test` checks it against vectors
   produced by `ledgerblue` itself ([test/make-scp-vectors.py](test/make-scp-vectors.py)) and
   against a simulated device.
 
-What the user sees: the Ledger asks to allow an "unsafe manager", shows the app's identifier
-(`appHash` in the manifest), and afterwards marks the app as not verified by Ledger. Nano X is left
+What the user sees: the Ledger asks to allow an "unsafe manager", shows the app's identifier, and
+afterwards marks the app as not verified by Ledger. The page shows the identifier to compare it with.
+For QSB 0.3.0 it is:
+
+| Ledger | Identifier |
+| --- | --- |
+| Nano S Plus | `aa85c99f340c40a5330376092fe8d7249886523c824bafaf061d0c614698d91c` |
+| Stax | `1837acc1e6085427da052564ad0393fe34548785b366e8165601d967dfabe08f` |
+| Flex | `573470a292758a556a38c87705f09650b814ecf96a24ea8e7c18474d2903cc12` |
+| Apex P | `bb6a804229b4a1d2ecb099564752a488daac65103243995cbe8575e31575989d` |
+
+Nano X is left
 out because Ledger doesn't let it take apps from outside the catalog (not re-checked against
 Ledger's current documentation; Apex P support is likewise assumed, not confirmed).
 
@@ -190,8 +204,22 @@ new address and fee. A saved withdrawal QSB never received is released the same 
 takes up one started in another browser. The Ledger itself refuses a second, different disclosure for
 a vault.
 
-Other safeguards, from an independent review of this flow:
+Other safeguards:
 
+- **Vault data:** before a deposit, a search or a withdrawal's approval, QSB's whole public
+  description of the vault must equal the one rebuilt from the Ledger, not only its script. The
+  Ledger asks to allow that export once per browser and vault; the page keeps the result's hash.
+- **Saved withdrawal:** if QSB's finished withdrawal isn't the one this browser saved, the page shows
+  both and goes on only once the user chooses QSB's.
+- **Exact fees:** a deposit, a withdrawal and a refund each show their exact network fee before the
+  Ledger is asked. A deposit or refund whose terms changed since isn't signed, and no rate above
+  1,000 sat/vB is.
+- **Stored records:** a refund or deposit kept in this browser counts only if it checks out: a refund
+  must carry the deposit key's signatures.
+- **Content-Security-Policy:** the built page runs only its own scripts and connects only to the QSB
+  service, mempool.space and Ledger. It shares its web origin, and so its browser storage, with the
+  organisation's other GitHub Pages sites.
+- **Signed copy:** once approved, the signed withdrawal can be saved as a file while the page is open.
 - **Minimum deposit:** a vault must be able to pay its own withdrawal fee later, at five times
   today's rate and at least 20 sat/vB.
 - **Fees:** MARA's minimum is the higher of the Slipstream rate and the floor it quotes, as in the SDK.
@@ -225,7 +253,8 @@ Also open:
 
 - **Installing is tested on one Nano S Plus only** (see [Installing the QSB app](#installing-the-qsb-app)).
   Stax, Flex and Apex P, and other OS versions, haven't been tried on hardware.
-- **An app update erases the app's records on the Ledger.** After that the device has no history
+- **Removing or updating the app erases its records on the Ledger**, including which withdrawal it
+  already approved. After that the device has no history
   for the seed and only its emergency withdrawal path remains. Reinstalling from this page is an
   app update.
 - **The emergency path is outside the BIP's custody conformance.** It uses the attestation

@@ -11,6 +11,7 @@ import {
   type DeviceManagementKit,
 } from "@ledgerhq/device-management-kit";
 import { PqbApp, PqbStatusError } from "../vendor/pqb-ledger/app.ts";
+import firmware from "./firmware.json" with { type: "json" };
 import { LoaderError, parseScript, sideload, type Send } from "./sideload.ts";
 
 /** Tells the user what to do on the device right now; "" clears it. */
@@ -68,7 +69,7 @@ export type SessionOptions = {
   /** The app's name on the Ledger. */
   appName: string;
   install: "catalog" | "sideload";
-  /** Where `manifest.json` and the install files are served, ending with "/". */
+  /** Where the install files are served, ending with "/". */
   firmwareBase: string;
 };
 
@@ -80,6 +81,9 @@ const text = (error: unknown) => {
   const e = error as { message?: unknown; originalError?: { message?: unknown }; _tag?: unknown };
   return [e?._tag, e?.message, e?.originalError?.message].filter((x) => typeof x === "string").join(" ");
 };
+
+const FULL =
+  "Your Ledger is full. Remove a coin app you don't use, then try again. Don't remove a QSB or PQB app that has held a vault: that erases its vault records.";
 
 /** What a loader status word means for the user. Codes as Ledger Live names them. */
 function refusal(statusWord: number): string {
@@ -94,29 +98,32 @@ function refusal(statusWord: number): string {
     case 0x5103:
     case 0x6a84:
     case 0x6a85:
-      return "Your Ledger is full. Remove an app you don't use (your funds stay safe), then try again.";
+      return FULL;
     default:
       return `Your Ledger didn't accept the QSB app (code ${statusWord.toString(16)}). Update your Ledger in Ledger Live, then try again.`;
   }
 }
 
-type Manifest = { devices: Record<string, { file: string; sha256: string }> };
+export type Firmware = { devices: Record<string, { file: string; sha256: string; appHash: string }> };
 
-/** The install commands for this Ledger model, from the build served with the site. */
-async function firmwareFor(base: string, targetId: number) {
+/**
+ * The install commands for this Ledger model, and the identifier the Ledger will show for them.
+ * What this page may install is fixed in firmware.json, part of its own code: a served file that
+ * isn't that build is refused, whatever a manifest beside it says.
+ */
+export async function firmwareFor(base: string, targetId: number, expected: Firmware = firmware) {
   const get = async (name: string) => {
     const response = await fetch(base + name, { cache: "no-cache" }).catch(() => undefined);
     if (!response?.ok) throw new Plain("Couldn't download the QSB app. Check your internet connection and try again.");
     return response;
   };
-  const manifest = (await (await get("manifest.json")).json()) as Manifest;
-  const entry = manifest.devices[`0x${targetId.toString(16).padStart(8, "0")}`];
+  const entry = expected.devices[`0x${targetId.toString(16).padStart(8, "0")}`];
   if (!entry) throw new Plain("The QSB app isn't available for this Ledger model yet.");
   const bytes = new Uint8Array(await (await get(entry.file)).arrayBuffer());
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   if (Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("") !== entry.sha256)
-    throw new Plain("The QSB app download was damaged. Try again.");
-  return parseScript(new TextDecoder().decode(bytes));
+    throw new Plain("The downloaded QSB app isn't the build this page expects, so nothing was installed. Reload the page and try again.");
+  return { script: parseScript(new TextDecoder().decode(bytes)), appHash: entry.appHash };
 }
 
 /** Wraps a connected session. */
@@ -185,12 +192,12 @@ export function openSession(sdk: DeviceManagementKit, sessionId: string, options
     await run(new GoToDashboardDeviceAction({ input: { unlockTimeout: 120_000 } }) as Action, say);
     const os = await sdk.sendCommand({ sessionId, command: new GetOsVersionCommand() });
     if (!isSuccessCommandResult(os)) throw new Plain("Couldn't read your Ledger's model. Unplug it, plug it back in and try again.");
-    const script = await firmwareFor(options.firmwareBase, os.data.targetId);
+    const { script, appHash } = await firmwareFor(options.firmwareBase, os.data.targetId);
     // The kit polls the device in the background; keep it quiet while the loader's session is open.
     const resume = sdk.disableDeviceSessionRefresher({ sessionId, blockerId: "qsb-install" });
     // An answer that takes more than a moment means the Ledger is waiting for its owner.
     const patient: Send = async (apdu) => {
-      const timer = setTimeout(() => say("Look at your Ledger and approve the request."), 1200);
+      const timer = setTimeout(() => say(`Look at your Ledger and approve the request. When it shows an identifier, approve only if it is ${appHash}.`), 1200);
       try {
         return await send(apdu);
       } finally {
@@ -239,7 +246,7 @@ export function openSession(sdk: DeviceManagementKit, sessionId: string, options
               : /refus|denied|reject|5501|6985/i.test(message)
                 ? "You declined on your Ledger. Try again when you're ready."
                 : /space|6a84|6a85/i.test(message)
-                  ? "Your Ledger is full. Remove an app you don't use (your funds stay safe), then try again."
+                  ? FULL
                   : "The install didn't finish. Check your internet connection and try again.",
         );
       }

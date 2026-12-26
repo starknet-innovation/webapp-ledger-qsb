@@ -1,8 +1,28 @@
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
-import { defineConfig, loadEnv } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 
 const shim = (name: string) => fileURLToPath(new URL(`./src/shims/${name}.ts`, import.meta.url));
+
+/**
+ * The built page's Content-Security-Policy. GitHub Pages can't send headers, so it is a <meta> tag,
+ * first in <head>. Not in development, where Vite injects inline scripts.
+ */
+function contentSecurityPolicy(connect: string[]): Plugin {
+  const policy = [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    `connect-src ${["'self'", ...new Set(connect.map((url) => new URL(url).origin))].join(" ")}`,
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ");
+  return {
+    name: "content-security-policy",
+    apply: "build",
+    transformIndexHtml: () => [{ tag: "meta", attrs: { "http-equiv": "Content-Security-Policy", content: policy }, injectTo: "head-prepend" }],
+  };
+}
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
@@ -11,7 +31,17 @@ export default defineConfig(({ mode }) => {
   return {
     // Relative asset paths, so the build works under a GitHub Pages project path.
     base: "./",
-    plugins: [react()],
+    plugins: [
+      react(),
+      contentSecurityPolicy([
+        env.VITE_QSB_API || "https://qsbvault.app",
+        "https://mempool.space",
+        env.VITE_BROADCAST_URL || "https://mempool.space",
+        // Ledger's own servers, which the Device Management Kit uses to install from the catalog.
+        "https://manager.api.live.ledger.com",
+        "wss://scriptrunner.api.live.ledger.com",
+      ]),
+    ],
     // Vite replaces process.env in production. Preserve the SDK's explicit Bitcoin network.
     define: { "process.env.QSB_NETWORK": JSON.stringify("mainnet") },
     resolve: {

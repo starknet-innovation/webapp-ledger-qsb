@@ -296,8 +296,10 @@ test("a paused search: the owner continues a plain or deployment pause, the oper
 
 test("a refused deposit is shown on the deposit screen", () => {
   const s = vaultStep({ vault: { status: "unfunded" }, waitingSats: 100_000n, minimumSats: 50_000n, depositRejected: "fee too low" });
-  assert.equal(s.step, "ready-to-deposit");
-  assert.match(s.detail ?? "", /wasn't accepted \(fee too low\)/);
+  assert.equal(s.step, "deposit-closed");
+  assert.match(s.detail ?? "", /didn't accept .* \(fee too low\)/);
+  assert.equal(vaultStep({ vault: { status: "unfunded" }, waitingSats: 0n, depositRecorded: true }).step, "deposit-closed", "after a reload too");
+  assert.equal(vaultStep({ vault: { status: "unfunded" }, waitingSats: 0n, depositRecorded: true, pendingDeposit: true }).step, "deposit-retry");
 });
 
 test("a refund pays the market rate, not MARA's", () => {
@@ -349,8 +351,10 @@ test("a withdrawal is quoted above MARA's floor: max(2 × floor, floor + 2 sat/v
 
 // ---- Flows: the backend with a fake Ledger and a fake SDK client. ----
 
-const { ledgerBackend, canonicalIntent, intentKey, reclaimProblem, withdrawalVsizeFor } = await import("../src/qsb/ledgerBackend.ts");
+type QsbErrorCode = import("@starknet-innovation/qsb-sdk").QsbErrorCode;
+const { ledgerBackend, canonicalIntent, currentIntent, depositKey, intentKey, reclaimProblem, withdrawalVsizeFor } = await import("../src/qsb/ledgerBackend.ts");
 const { hex } = await import("@scure/base");
+const { QsbClient, QsbError } = await import("@starknet-innovation/qsb-sdk");
 
 const BROADCAST_URL = "https://broadcast.test/api/tx";
 const VAULT_ID = "11111111-1111-4111-8111-111111111111";
@@ -362,6 +366,9 @@ const FUNDING_TXID_INTERNAL = Uint8Array.from({ length: 32 }, (_, i) => i);
 const FUNDING = { txid: hex.encode(Uint8Array.from(FUNDING_TXID_INTERNAL).reverse()), vout: 0, value: "500000" };
 const DESTINATION = p2wpkh(secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true), NETWORK).address!;
 const DEST_SCRIPT = hex.encode(OutScript.encode(Address(NETWORK).decode(DESTINATION)));
+
+/** What the SDK is told the user's deposit is. */
+const DEPOSIT = { txid: FUNDING.txid, vout: FUNDING.vout };
 
 type Flow = ReturnType<typeof flow>;
 
@@ -414,9 +421,15 @@ function flow(setup: {
   allocate?: "ok" | "response-lost";
   restored?: boolean;
   spent?: boolean;
+  /** This site may not store data in the browser. */
+  storageBlocked?: boolean;
   resendable?: boolean;
   resubmitFails?: number;
   changeManifest?: boolean;
+  /** withdrawals.create fails with this code; the SDK has saved the intent by then. */
+  createFails?: QsbErrorCode;
+  /** withdrawals.cancel fails with this code, and releases nothing. */
+  cancelFails?: QsbErrorCode;
 }) {
   const { map, storage } = memoryStorage();
   const log: string[] = [];
@@ -526,7 +539,7 @@ function flow(setup: {
   const backend = ledgerBackend(device as never, {
     api: "https://qsb.test",
     broadcastUrl: BROADCAST_URL,
-    storage,
+    storage: setup.storageBlocked ? () => undefined : storage,
     fetch,
     persist: () => void persisted++,
     client: (o) => {
@@ -563,12 +576,27 @@ function flow(setup: {
             await auth();
             return job ? [job] : [];
           },
-          async create(input: { feeRate?: string }) {
-            if (setup.changeManifest && input.feeRate) {
-              await o.authorizations!.claim(intentKey(hex.encode(SCRIPT_HASH)), schemaOrderedJson(
-                manifestFor(BigInt(Number(input.feeRate) * 1000), { outputValue: "1" }),
-              ));
+          // As the SDK does: a cancellation is a record beside the intent, claimed once QSB confirmed it.
+          async cancel(vaultId: string) {
+            log.push(`cancel ${vaultId}`);
+            if (setup.cancelFails) throw new QsbError(setup.cancelFails, "sdk message");
+            const { key, text } = await currentIntent(o.authorizations!, hex.encode(SCRIPT_HASH));
+            if (text === undefined) throw new QsbError("withdrawal_intent_missing", "sdk message");
+            await o.authorizations!.claim(`${key}:cancelled`, hashOf(text));
+            return { cancelled: JSON.parse(text) };
+          },
+          async create(input: { feeRate?: string; destination?: string }) {
+            // As the SDK does: a new intent is saved before QSB is asked.
+            if (input.feeRate) {
+              const script = OutScript.encode(Address(NETWORK).decode(input.destination!));
+              const fee = (BigInt(withdrawalVsizeFor(script.length)) * BigInt(Math.round(Number(input.feeRate) * 1000)) + 999n) / 1000n;
+              const { key } = await currentIntent(o.authorizations!, hex.encode(SCRIPT_HASH));
+              await o.authorizations!.claim(key, schemaOrderedJson(manifestFor(0n, {
+                destination: input.destination, outputScript: hex.encode(script), fee: fee.toString(),
+                outputValue: setup.changeManifest ? "1" : (BigInt(FUNDING.value) - fee).toString(),
+              })));
             }
+            if (setup.createFails) throw new QsbError(setup.createFails, "sdk message");
             log.push(`create ${JSON.stringify(input)}`);
             return { job: {} };
           },
@@ -583,7 +611,7 @@ function flow(setup: {
           async assemble() {
             log.push("assemble");
             // The real SDK checks the journal holds the exact intent before asking the Ledger.
-            const saved = map.get(`qsb-journal:${intentKey(hex.encode(SCRIPT_HASH))}`);
+            const { text: saved } = await currentIntent(o.authorizations!, hex.encode(SCRIPT_HASH));
             assert.equal(saved, job && canonicalIntent(job.manifest as never));
             return { jobId: JOB_ID, txid: "f".repeat(64) };
           },
@@ -600,7 +628,7 @@ function flow(setup: {
   });
   const journalKey = `qsb-journal:${intentKey(hex.encode(SCRIPT_HASH))}`;
   return {
-    backend, map, log, hints, journalKey, refundCalls, broadcasts, verifiedAddresses,
+    backend, job, map, log, hints, journalKey, refundCalls, broadcasts, verifiedAddresses,
     signIns: () => signIns, persisted: () => persisted, allocations: () => allocations,
   };
 }
@@ -675,7 +703,200 @@ test("a new withdrawal is quoted at the margin rate, after the funding check", a
   assert.deepEqual(f.log, []);
   await assert.rejects(f.backend.withdraw({ ...quote, payoutSats: 1n }, quiet), /Review the withdrawal/);
   await f.backend.withdraw(quote, quiet);
+  assert.deepEqual(f.log, [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: DESTINATION, feeRate: "10", funding: DEPOSIT, costAccepted: true })}`]);
+});
+
+// ---- Cancelling a withdrawal QSB never received. ----
+
+test("the journal is read exactly as the SDK reads and writes it", async () => {
+  const { map, storage } = memoryStorage();
+  const journal = localJournal(storage, () => {});
+  const scriptHash = hex.encode(SCRIPT_HASH);
+  const sdk = new QsbClient({
+    baseUrl: "https://qsb.test", signer: { address: deposit.address, publicKey: hex.encode(deposit.publicKey), signPsbt() {} },
+    authorizations: journal, custody: { confirmVault() {}, authorizeWithdrawal() {} }, credentials: { get() {} },
+  } as never);
+  const fromSdk = () => (sdk as unknown as { signing: { currentIntent(v: { scriptHash: string }): Promise<unknown> } }).signing.currentIntent({ scriptHash });
+  const same = async (expected: { key: string; text?: string }) => {
+    assert.deepEqual(await currentIntent(journal, scriptHash), expected);
+    assert.deepEqual(await fromSdk(), expected);
+  };
+  await same({ key: `qsb-intent:mainnet:${scriptHash}` });
+  for (const [n, key] of [`qsb-intent:mainnet:${scriptHash}`, `qsb-intent:mainnet:${scriptHash}:1`, `qsb-intent:mainnet:${scriptHash}:2`].entries()) {
+    await journal.claim(key, `intent ${n}`);
+    await same({ key, text: `intent ${n}` });
+    await journal.claim(`${key}:cancelled`, hashOf(`intent ${n}`));
+  }
+  await same({ key: `qsb-intent:mainnet:${scriptHash}:3` });
+  // A cancellation record for other text stops both, rather than freeing or reviving an intent.
+  map.set(`qsb-journal:qsb-intent:mainnet:${scriptHash}:1:cancelled`, hashOf("another"));
+  await assert.rejects(currentIntent(journal, scriptHash), /damaged/);
+  await assert.rejects(fromSdk(), /doesn't match/);
+
+  await (sdk as unknown as { recordDeposit(v: { scriptHash: string }, p: { txid: string; vout: number }): Promise<void> }).recordDeposit({ scriptHash }, { txid: FUNDING.txid, vout: 0 });
+  assert.equal(await journal.get(depositKey(scriptHash)), JSON.stringify({ txid: FUNDING.txid, vout: 0 }));
+});
+
+test("a withdrawal stuck below the minimum fee can be cancelled and replaced", async () => {
+  const f = flow({ job: null, rates: { slipstream_rate: 5, submit_fee_rate: 5 } });
+  const old = schemaOrderedJson(manifestFor(3_000n));
+  f.map.set(f.journalKey, old);
+  await assert.rejects(f.backend.quoteWithdrawal(DESTINATION, quiet), /Wait for fees to drop, or cancel it/);
+
+  await f.backend.cancelWithdrawal(quiet);
+  assert.deepEqual(f.log, [`cancel ${VAULT_ID}`]);
+  assert.equal(f.map.get(f.journalKey), old, "the journal is never rewritten");
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.step, "in-vault");
+  assert.equal(view.destination, undefined);
+
+  // Any address, at today's fee.
+  const quote = await f.backend.quoteWithdrawal(P2TR_DESTINATION, quiet);
+  await f.backend.withdraw(quote, quiet);
+  assert.deepEqual(f.log.slice(1), [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: P2TR_DESTINATION, feeRate: "10", funding: DEPOSIT, costAccepted: true })}`]);
+  assert.equal(JSON.parse(f.map.get(`${f.journalKey}:1`)!).destination, P2TR_DESTINATION);
+  assert.equal(f.map.get(f.journalKey), old);
+});
+
+test("a payout changed by the SDK is blocked for a replacement withdrawal too", async () => {
+  const f = flow({ job: null, changeManifest: true });
+  f.map.set(f.journalKey, schemaOrderedJson(manifestFor(3_000n)));
+  await f.backend.cancelWithdrawal(quiet);
+  const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
+  await assert.rejects(f.backend.withdraw(quote, quiet), /changed after review/);
+  assert.equal(f.map.get(`${f.journalKey}:1`), undefined);
+});
+
+test("a cancellation QSB didn't confirm keeps the saved withdrawal", async () => {
+  for (const [code, expected] of [["withdrawal_cancel_unconfirmed", /still stands/], ["withdrawal_exists", /already has a withdrawal/]] as const) {
+    const f = flow({ job: null, cancelFails: code });
+    f.map.set(f.journalKey, schemaOrderedJson(manifestFor(10_000n)));
+    await assert.rejects(f.backend.cancelWithdrawal(quiet), expected);
+    assert.equal(f.map.get(`${f.journalKey}:cancelled`), undefined);
+    const view = (await f.backend.snapshot(quiet)).vault!;
+    assert.equal(view.step, "withdrawal-not-started");
+    assert.equal(view.destination, DESTINATION);
+  }
+});
+
+test("a quote reviewed before the saved withdrawal was cancelled can't start one", async () => {
+  const f = flow({ job: null });
+  f.map.set(f.journalKey, schemaOrderedJson(manifestFor(10_000n)));
+  const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
+  await f.backend.cancelWithdrawal(quiet);
+  await assert.rejects(f.backend.withdraw(quote, quiet), /Review the withdrawal/);
+  // Cancelled in another tab: this page still holds the review.
+  const g = flow({ job: null });
+  const saved = schemaOrderedJson(manifestFor(10_000n));
+  g.map.set(g.journalKey, saved);
+  const stale = await g.backend.quoteWithdrawal(DESTINATION, quiet);
+  g.map.set(`${g.journalKey}:cancelled`, hashOf(saved));
+  await assert.rejects(g.backend.withdraw(stale, quiet), /changed\. Review it again/);
+  assert.deepEqual(g.log, []);
+});
+
+test("a replacement started in another browser is taken back beside the cancelled one", async () => {
+  const m = manifestFor(10_000n);
+  const f = flow({ job: { status: "awaiting_authorization", manifest: m, manifestHash: hashOf(schemaOrderedJson(m)) } });
+  const old = schemaOrderedJson(manifestFor(3_000n, { idempotencyKey: "33333333-3333-4333-8333-333333333333" }));
+  f.map.set(f.journalKey, old);
+  f.map.set(`${f.journalKey}:cancelled`, hashOf(old));
+  assert.equal((await f.backend.snapshot(quiet)).vault!.fromElsewhere, hashOf(schemaOrderedJson(m)));
+  await f.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)));
+  assert.equal(f.map.get(`${f.journalKey}:1`), schemaOrderedJson(m));
+  assert.equal(f.map.get(f.journalKey), old);
+  assert.deepEqual(f.log, ["assemble", "submit"]);
+});
+
+test("a saved withdrawal QSB never got gives way to the one QSB has", async () => {
+  const m = manifestFor(10_000n);
+  const job = { status: "awaiting_authorization", manifest: m, manifestHash: hashOf(schemaOrderedJson(m)) };
+  const old = schemaOrderedJson(manifestFor(9_000n, { idempotencyKey: "33333333-3333-4333-8333-333333333333" }));
+  const f = flow({ job });
+  f.map.set(f.journalKey, old);
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.step, "ready-to-approve");
+  assert.equal(view.fromElsewhere, hashOf(schemaOrderedJson(m)), "the user is asked to check the address");
+  await f.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)));
+  assert.deepEqual(f.log, [`cancel ${VAULT_ID}`, "assemble", "submit"]);
+  assert.equal(f.map.get(`${f.journalKey}:cancelled`), hashOf(old));
+  assert.equal(f.map.get(`${f.journalKey}:1`), schemaOrderedJson(m));
+
+  // Nothing is taken over, or asked of the Ledger, unless QSB confirms the cancellation and its job checks out.
+  const unconfirmed = flow({ job: { ...job }, cancelFails: "withdrawal_cancel_unconfirmed" });
+  unconfirmed.map.set(unconfirmed.journalKey, old);
+  await assert.rejects(unconfirmed.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m))), /Try approving again/);
+  assert.deepEqual(unconfirmed.log, [`cancel ${VAULT_ID}`]);
+  const forged = flow({ job: { ...job, manifestHash: "00".repeat(32) } });
+  forged.map.set(forged.journalKey, old);
+  assert.equal((await forged.backend.snapshot(quiet)).vault!.step, "failed");
+  await assert.rejects(forged.backend.finishWithdrawal(quiet), /doesn't check out/);
+  assert.deepEqual(forged.log, []);
+  assert.equal(forged.map.get(`${forged.journalKey}:cancelled`), undefined);
+});
+
+test("a withdrawal that changed after the page showed it isn't approved", async () => {
+  const mine = manifestFor(10_000n);
+  const other = manifestFor(10_000n, { destination: P2TR_DESTINATION, outputScript: hex.encode(OutScript.encode(Address(NETWORK).decode(P2TR_DESTINATION))) });
+  for (const saved of [schemaOrderedJson(mine), undefined]) {
+    const f = flow({ job: { status: "awaiting_authorization", manifest: mine, manifestHash: hashOf(schemaOrderedJson(mine)) } });
+    if (saved) f.map.set(f.journalKey, saved);
+    const shown = (await f.backend.snapshot(quiet)).vault!;
+    assert.equal(shown.destination, DESTINATION);
+    Object.assign(f.job!, { manifest: other, manifestHash: hashOf(schemaOrderedJson(other)) });
+    await assert.rejects(f.backend.finishWithdrawal(quiet, shown.fromElsewhere), /Check its address on this page/);
+    // A check that was running at the click has read the change by now: the click was still on the first one.
+    await f.backend.snapshot(quiet);
+    await assert.rejects(f.backend.finishWithdrawal(quiet, shown.fromElsewhere), /Check its address on this page/);
+    assert.deepEqual(f.log, [], "nothing is cancelled, assembled or sent");
+    assert.equal(f.map.get(f.journalKey), saved);
+  }
+});
+
+test("the SDK's error codes are shown in the user's words", async () => {
+  for (const [code, expected] of [
+    ["withdrawal_unconfirmed", /didn't confirm that the withdrawal started/],
+    ["withdrawal_solver_changed", /Cancel it, then start a new one/],
+    ["withdrawal_cancelled", /already cancelled/],
+    ["refused_by_service", /is saved: start it later, or cancel it/],
+    ["deposit_refused", /Don't approve or send another one/],
+    ["submission_uncertain", /may have been sent/],
+  ] as const) {
+    const f = flow({ job: null, createFails: code });
+    f.map.set(f.journalKey, schemaOrderedJson(manifestFor(10_000n)));
+    const quote = await f.backend.quoteWithdrawal(DESTINATION, quiet);
+    await assert.rejects(f.backend.withdraw(quote, quiet), expected);
+  }
+});
+
+test("a recovered vault without a Ledger record names the deposit checked on Bitcoin", async () => {
+  const f = flow({ restored: true, job: null });
+  await f.backend.recoverVault!(0, RECOVERY_ATTESTATION, quiet);
+  await f.backend.withdraw(await f.backend.quoteWithdrawal(DESTINATION, quiet), quiet);
+  assert.deepEqual(f.log, ["funding-tx", "outspend", "funding-tx", "outspend",
+    `create ${JSON.stringify({ vaultId: VAULT_ID, destination: DESTINATION, feeRate: "10", funding: DEPOSIT, costAccepted: true })}`]);
+});
+
+test("without a deposit on the Ledger's record, the SDK is left to its own journal", async () => {
+  const f = flow({ job: null, record: { funding: null } });
+  await f.backend.withdraw(await f.backend.quoteWithdrawal(DESTINATION, quiet), quiet);
   assert.deepEqual(f.log, [`create ${JSON.stringify({ vaultId: VAULT_ID, destination: DESTINATION, feeRate: "10", costAccepted: true })}`]);
+});
+
+test("a vault whose signed deposit was refused offers its bitcoin back, not another deposit", async () => {
+  const f = flow({ vault: { status: "unfunded", funding: undefined }, utxos: [{ txid: "aa".repeat(32), vout: 0, value: "500000" }] });
+  assert.equal((await f.backend.snapshot(quiet)).vault!.step, "ready-to-deposit");
+  f.map.set(`qsb-journal:${depositKey(hex.encode(SCRIPT_HASH))}`, JSON.stringify(DEPOSIT));
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.step, "deposit-closed");
+  assert.equal(view.refundableSats, 500_000n);
+});
+
+test("a vault still opens, with its refund, when the browser stores nothing", async () => {
+  const f = flow({ storageBlocked: true, vault: { status: "unfunded", funding: undefined }, utxos: [{ txid: "aa".repeat(32), vout: 0, value: "500000" }] });
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.step, "ready-to-deposit");
+  assert.equal(view.refundableSats, 500_000n);
 });
 
 test("a higher fee floor requires review of a fresh quote before starting a search", async () => {
@@ -710,7 +931,7 @@ test("a restored Ledger can recover a registered vault and continue its exact jo
   assert.equal(view.recovered, true);
   assert.equal(view.step, "ready-to-approve");
   await assert.rejects(f.backend.deposit(quiet), /can't take new deposits/);
-  await f.backend.finishWithdrawal(quiet);
+  await f.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)));
   assert.deepEqual(f.log, ["funding-tx", "outspend", "assemble", "submit"]);
   assert.equal(f.map.get(f.journalKey), schemaOrderedJson(m));
 });
@@ -761,10 +982,10 @@ test("H1: a withdrawal started elsewhere is taken back exactly from QSB's job, t
   const f = flow({ job: { status: "awaiting_authorization", manifest: m, manifestHash: hashOf(schemaOrderedJson(m)) } });
   const view = (await f.backend.snapshot(quiet)).vault!;
   assert.equal(view.step, "ready-to-approve");
-  assert.equal(view.fromElsewhere, true);
+  assert.equal(view.fromElsewhere, hashOf(schemaOrderedJson(m)));
   assert.equal(view.destination, DESTINATION);
 
-  await f.backend.finishWithdrawal(quiet);
+  await f.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)));
   assert.equal(f.map.get(f.journalKey), schemaOrderedJson(m), "the SDK's exact journal value");
   assert.equal(f.persisted(), 1, "the browser is asked to keep the journal");
   assert.deepEqual(f.log, ["assemble", "submit"]);
@@ -840,7 +1061,7 @@ test("a failed signed deposit resend stays available until its outcome is known"
   await assert.rejects(f.backend.retryDeposit(quiet), /fee too low/);
   assert.equal(f.log.filter((line) => line === "resubmit").length, 2);
   const after = (await f.backend.snapshot(quiet)).vault!;
-  assert.equal(after.step, "ready-to-deposit");
+  assert.equal(after.step, "deposit-closed");
   assert.match(after.detail ?? "", /fee too low/);
 });
 

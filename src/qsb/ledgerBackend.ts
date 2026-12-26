@@ -18,12 +18,14 @@
 import {
   ApiRequestError,
   QsbClient,
+  QsbError,
   type AuthorizationStore,
   type Credentials,
   type ExternalCustody,
   type PendingDeposit,
   type PendingDeposits,
   type QsbClientOptions,
+  type QsbErrorCode,
   type Signer,
   type SignedWithdrawal,
   type WithdrawalSigningRequest,
@@ -314,6 +316,8 @@ type JobLike = { status: string; error?: string };
 
 const SAFE = "Your bitcoin is safe in the vault.";
 const OPERATOR = "This needs QSB's operator: contact them and mention the reference below.";
+/** For screens without a reference. */
+const CONTACT = "This needs QSB's operator: contact them.";
 
 /**
  * A failed withdrawal, in the user's words. A failed withdrawal can't be retried: QSB keeps the
@@ -376,8 +380,10 @@ export type StepInput = {
   sweepableSats?: bigint;
   /** Below this, bitcoin at the deposit address waits for more (see minimumDeposit). */
   minimumSats?: bigint;
-  /** The miner refused this vault's last deposit, with its reason. */
+  /** The miner refused this vault's deposit, with its reason. */
   depositRejected?: string;
+  /** This browser's journal records a signed deposit for the vault: the SDK never signs another. */
+  depositRecorded?: boolean;
   job?: JobLike | null;
   /** This browser's journal holds a withdrawal intent for the vault, but QSB has no withdrawal yet. */
   savedIntent?: boolean;
@@ -409,14 +415,15 @@ export function vaultStep(input: StepInput): { step: VaultStep; detail?: string;
   if (vault?.status === "spent") return { step: "sent" };
   if (!vault || vault.status === "unfunded") {
     if (input.pendingDeposit) return { step: "deposit-retry" };
-    const rejected =
-      input.depositRejected !== undefined
-        ? `Your last deposit wasn't accepted${input.depositRejected ? ` (${input.depositRejected})` : ""}. Nothing left the deposit address. Try again.`
-        : undefined;
+    if (input.depositRejected !== undefined || input.depositRecorded)
+      return {
+        step: "deposit-closed",
+        ...(input.depositRejected ? { detail: `The miner didn't accept this vault's deposit (${input.depositRejected}).` } : {}),
+      };
     if (input.waitingSats === 0n) return { step: "awaiting-bitcoin" };
     if (input.minimumSats !== undefined && (input.sweepableSats ?? input.waitingSats) < input.minimumSats)
       return { step: "awaiting-bitcoin", detail: "This is below the minimum needed to move it into this vault." };
-    return rejected ? { step: "ready-to-deposit", detail: rejected } : { step: "ready-to-deposit" };
+    return { step: "ready-to-deposit" };
   }
   if (vault.status === "submitted") return { step: "depositing" };
   if (input.fundingMismatch)
@@ -464,8 +471,38 @@ function matchesWithdrawalQuote(review: ReviewedWithdrawal, manifest: Manifest):
     BigInt(manifest.fee) === quote.feeSats && BigInt(manifest.outputValue) === quote.payoutSats;
 }
 
-/** The SDK's journal key for a vault's intent: `qsb-intent:${NETWORK_ID}:${scriptHash}`; QSB is mainnet only. */
-export const intentKey = (scriptHash: string) => `qsb-intent:mainnet:${scriptHash}`;
+const sha256Hex = (text: string) => hex.encode(sha256(new TextEncoder().encode(text)));
+
+/**
+ * The SDK's journal key for a vault's nth intent: `qsb-intent:${NETWORK_ID}:${scriptHash}`, then
+ * `:1`, `:2`… for each one that replaced a cancelled intent. QSB is mainnet only.
+ */
+export const intentKey = (scriptHash: string, n = 0) => `qsb-intent:mainnet:${scriptHash}${n ? `:${n}` : ""}`;
+
+/** The SDK's journal key for the outpoint of a vault's signed deposit, claimed before it is sent. */
+export const depositKey = (scriptHash: string) => `qsb-deposit:mainnet:${scriptHash}`;
+
+/** True for the key of any of the vault's intents, and false for a cancellation record's. */
+const isIntentKey = (key: string, scriptHash: string) => {
+  const base = intentKey(scriptHash);
+  return key.startsWith(base) && /^(:[1-9]\d*)?$/.test(key.slice(base.length));
+};
+
+/**
+ * The vault's current intent, or the free key for its next one, read as the SDK reads it. The
+ * journal is never rewritten: a cancelled intent keeps its entry, with the SHA-256 of its text
+ * beside it at `<key>:cancelled`, and the next intent takes the next key.
+ */
+export async function currentIntent(journal: Pick<AuthorizationStore, "get">, scriptHash: string): Promise<{ key: string; text?: string }> {
+  for (let n = 0; ; n++) {
+    const key = intentKey(scriptHash, n);
+    const text = await journal.get(key);
+    if (text === undefined) return { key };
+    const cancelled = await journal.get(`${key}:cancelled`);
+    if (cancelled === undefined) return { key, text };
+    if (cancelled !== sha256Hex(text)) throw new Plain(`This browser's record of a cancelled withdrawal is damaged, so nothing was started or signed. ${CONTACT}`);
+  }
+}
 
 /**
  * The SDK's journal value for an intent: JSON.stringify(canonicalManifest(manifest)), where
@@ -542,7 +579,7 @@ export function reclaimProblem(
 ): string | undefined {
   const blocked = (why: string) => `This withdrawal was started in another browser, and ${why} So this page won't ask your Ledger to approve it. ${SAFE} ${OPERATOR}`;
   const m = job.manifest;
-  if (hex.encode(sha256(new TextEncoder().encode(canonicalIntent(m)))) !== job.manifestHash.toLowerCase())
+  if (sha256Hex(canonicalIntent(m)) !== job.manifestHash.toLowerCase())
     return blocked("QSB's copy of it doesn't check out.");
   if (m.vaultId !== vault.id || m.idempotencyKey !== job.id) return blocked("it belongs to another vault.");
   if (!vault.funding || !samePoint(m.funding, vault.funding)) return blocked("it doesn't spend this vault's deposit.");
@@ -699,6 +736,35 @@ const VAULT_REFUSED: Record<string, string> = {
 const FEES_TOO_HIGH =
   "Network fees are higher right now than this withdrawal pays, so it can't be sent yet. It can be sent once fees drop; this page checks by itself. Your bitcoin is safe in the vault, and nothing was asked of your Ledger.";
 
+const SAVED_FEE_TOO_LOW =
+  "Network fees are higher right now than your saved withdrawal pays, so it wasn't started. Wait for fees to drop, or cancel it and start a new one. Your bitcoin is safe in the vault.";
+
+// A withdrawal's POST may have reached the miner (SDK submitWithdrawal; server/submit-exact.ts).
+const MAYBE_SENT =
+  "Your withdrawal may have been sent. QSB is checking, and this page will update by itself. If it asks you to approve again, that's safe: exactly the same transaction is sent.";
+
+/** The SDK's stable error codes, in the user's words. A code left out falls back to its message. */
+const SDK_ERRORS: Partial<Record<QsbErrorCode, string>> = {
+  fee_below_minimum: FEES_TOO_HIGH.replace(", and nothing was asked of your Ledger", ""),
+  miner_quote_unavailable: "The network fee couldn't be checked. Try again in a moment.",
+  refused_by_service: "QSB isn't taking this request right now. A withdrawal you were starting is saved: start it later, or cancel it.",
+  deposit_refused: `QSB can't take a deposit into this vault. Don't approve or send another one for it. One that was already sent may still confirm. ${CONTACT}`,
+  deposit_recorded: "A deposit into this vault was already signed, so it can't take another. Create a new vault for this bitcoin.",
+  funding_unrecorded: `Neither your Ledger nor this browser has a record of this vault's deposit. Nothing was started. ${SAFE} ${CONTACT}`,
+  funding_mismatch: `This browser recorded another deposit for this vault than the one QSB has. Nothing was started. ${SAFE} If you made the deposit from another browser, withdraw from that one. Otherwise contact QSB's operator.`,
+  withdrawal_signature_required: `QSB is set to ask for a signature this page can't make before starting a withdrawal from this vault. Nothing was started. ${CONTACT}`,
+  withdrawal_intent_elsewhere: `This browser's saved withdrawal belongs to another QSB record of this vault. Nothing was changed. ${CONTACT}`,
+  withdrawal_exists: "QSB already has a withdrawal from this vault, so it can't be cancelled or replaced. This page follows that one.",
+  withdrawal_solver_changed: "QSB can't run this saved withdrawal any more. Nothing was started. Cancel it, then start a new one.",
+  withdrawal_unconfirmed: "QSB didn't confirm that the withdrawal started. If this page still offers to start it, review it again or cancel it. Both are safe.",
+  withdrawal_cancelled: "This withdrawal was already cancelled, so it wasn't started. Cancel it here too, then start a new one.",
+  withdrawal_intent_missing: "There's no saved withdrawal to cancel. You can start a new one.",
+  withdrawal_authorized: "You may have already approved this withdrawal on your Ledger, so it can't be cancelled.",
+  withdrawal_cancel_unconfirmed: "QSB didn't confirm the cancellation, so your saved withdrawal still stands. Try cancelling it again.",
+  submission_disabled: "QSB isn't taking transactions right now. Try again later.",
+  submission_uncertain: MAYBE_SENT,
+};
+
 /** What an unrecognised error says about itself: its message, and the service's status and code. */
 function details(error: unknown): string {
   // The Ledger kit rejects with tagged objects that aren't Errors.
@@ -725,6 +791,7 @@ const DEVICE_REFUSED: Record<number, string> = {
  */
 export function plain(error: unknown, fallback: string): Plain {
   if (error instanceof Plain) return error;
+  if (error instanceof QsbError && SDK_ERRORS[error.code]) return new Plain(SDK_ERRORS[error.code]!, { cause: error });
   if (error instanceof ApiRequestError) {
     if (error.code && VAULT_REFUSED[error.code]) return new Plain(VAULT_REFUSED[error.code], { cause: error });
     if (error.code === "reconcile_required" || error.code === "operator_review_required")
@@ -740,16 +807,8 @@ export function plain(error: unknown, fallback: string): Plain {
     return new Plain("Couldn't reach QSB. Check your internet connection and try again.", { cause: error });
   if (/insufficient funds/i.test(message))
     return new Plain("There isn't enough at the deposit address to pay the network fee.", { cause: error });
-  // A withdrawal's POST may have reached the miner (SDK submitWithdrawal; server/submit-exact.ts).
-  if (/submission outcome is uncertain/i.test(message))
-    return new Plain(
-      "Your withdrawal may have been sent. QSB is checking, and this page will update by itself. If it asks you to approve again, that's safe: exactly the same transaction is sent.",
-      { cause: error },
-    );
   if (/spent by a different transaction/i.test(message))
     return new Plain(`The vault's bitcoin was spent by a different transaction. Don't approve anything else. ${OPERATOR}`, { cause: error });
-  if (/below MARA's current minimum/i.test(message)) return new Plain(FEES_TOO_HIGH.replace(", and nothing was asked of your Ledger", ""), { cause: error });
-  if (/fee quote is unavailable/i.test(message)) return new Plain("The network fee couldn't be checked. Try again in a moment.", { cause: error });
   if (/switched off|disabled/i.test(message)) return new Plain("QSB isn't taking transactions right now. Try again later.", { cause: error });
   if (/submission to MARA isn't confirmed/i.test(message))
     return new Plain("Your deposit is signed, but QSB couldn't confirm it was sent. Try again: the same deposit is resent.", { cause: error });
@@ -961,7 +1020,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
       authorizations: {
         get: (key) => journal.get(key),
         async claim(key, value) {
-          if (starting && key === intentKey(starting.scriptHash) && !matchesWithdrawalQuote(starting, JSON.parse(value)))
+          if (starting && isIntentKey(key, starting.scriptHash) && !matchesWithdrawalQuote(starting, JSON.parse(value)))
             throw new Plain("The withdrawal changed after review. Get a new quote before starting it.");
           await journal.claim(key, value);
         },
@@ -1070,9 +1129,18 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   /** This browser's saved intent for the vault, or undefined (also when storage can't be read). */
   const savedIntent = async (vault: PublicVault) => {
     try {
-      return await journal.get(intentKey(vault.scriptHash));
+      return (await currentIntent(journal, vault.scriptHash)).text;
     } catch {
       return undefined;
+    }
+  };
+
+  /** True when this browser's journal records a deposit for the vault (false when storage can't be read). */
+  const depositRecorded = async (vault: PublicVault) => {
+    try {
+      return (await journal.get(depositKey(vault.scriptHash))) !== undefined;
+    } catch {
+      return false;
     }
   };
 
@@ -1080,29 +1148,38 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
   const assertFunding = (c: Current, vault: PublicVault) => {
     if (fundingDiffers(c.record, vault.funding))
       throw new Plain(
-        `The deposit QSB has for this vault isn't the one your Ledger recorded. Nothing was started or signed. ${SAFE} ${OPERATOR.replace(" and mention the reference below", "")}`,
+        `The deposit QSB has for this vault isn't the one your Ledger recorded. Nothing was started or signed. ${SAFE} ${CONTACT}`,
       );
   };
 
   /**
    * Makes sure this browser's journal holds the job's exact intent, as the SDK needs before it
    * asks the Ledger. One started in another browser (or before site data was cleared) is taken
-   * back from QSB's job, only when it checks out against QSB's vault and the Ledger's record.
+   * back from QSB's job, only when it checks out against QSB's vault and the Ledger's record. If
+   * this browser saved another one that never reached QSB, that one is cancelled at QSB first.
+   * Only `shown`, the one the page asked the user to check (VaultView.fromElsewhere), is taken back.
    */
-  const ensureIntent = async (c: Current, vault: PublicVault, job: Job) => {
+  const ensureIntent = async (c: Current, vault: PublicVault, job: Job, shown?: string) => {
     const value = canonicalIntent(job.manifest as Manifest);
-    const saved = await journal.get(intentKey(vault.scriptHash));
+    const { text: saved } = await currentIntent(journal, vault.scriptHash);
     const recovered = isRecovered(c.record);
-    if (recovered || saved === undefined) {
+    if (recovered || saved !== value) {
       const problem = reclaimProblem(c.record, vault, job as Parameters<typeof reclaimProblem>[2], recovered);
       if (problem) throw new Plain(problem);
     }
-    if (saved !== undefined) {
-      if (saved !== value)
-        throw new Plain(`This browser has a different withdrawal saved for this vault than the one QSB has. Nothing was signed. ${OPERATOR}`);
-      return;
-    }
-    await journal.claim(intentKey(vault.scriptHash), value);
+    if (saved === value) return;
+    if (shown !== sha256Hex(value))
+      throw new Plain("This withdrawal was started in another browser. Nothing was asked of your Ledger. Check its address on this page, then approve it.");
+    if (saved !== undefined)
+      try {
+        await withClient(c, (q) => q.withdrawals.cancel(vault.id));
+      } catch (error) {
+        if (!(error instanceof QsbError && error.code === "withdrawal_cancel_unconfirmed")) throw error;
+        throw new Plain("QSB didn't answer clearly, so nothing was asked of your Ledger. Try approving again.", { cause: error });
+      }
+    const { key, text } = await currentIntent(journal, vault.scriptHash);
+    if (text !== undefined) throw new Plain("The saved withdrawal changed. Nothing was signed. Try again.");
+    await journal.claim(key, value);
   };
 
   /** What QSB says about a submitted withdrawal, at most once a minute. */
@@ -1226,7 +1303,8 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         const minimumSats =
           !funded && rates ? minimumDeposit(current ? current.scriptHex.length / 2 : SCRIPT_LEN, minerRate(rates), sweepable.length) : undefined;
         const intent = funded && current ? await savedIntent(current) : undefined;
-        const fromElsewhere = !!job && intent === undefined;
+        // Also when this browser saved another withdrawal, which never reached QSB.
+        const fromElsewhere = job?.status === "awaiting_authorization" && intent !== canonicalIntent(job.manifest as Manifest);
         const submission = job && (job.status === "submitted" || job.status === "confirmed") ? await observe(c, job) : undefined;
         const viewState = vaultStep({
           vault: current,
@@ -1235,19 +1313,20 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           sweepableSats,
           minimumSats,
           depositRejected: current ? rejected.get(current.id) : undefined,
+          depositRecorded: !!current && !funded && (await depositRecorded(current)),
           job,
           savedIntent: intent !== undefined,
           fundingMismatch: !!current && funded && fundingDiffers(c.record, current.funding),
           feeTooLow: job?.status === "awaiting_authorization" && !!rates && intentRate(job.manifest) < minerFloor(rates),
           reclaimProblem:
-            job?.status === "awaiting_authorization" && current && fromElsewhere
+            job && current && fromElsewhere
               ? reclaimProblem(c.record, current, job as Parameters<typeof reclaimProblem>[2], isRecovered(c.record))
               : undefined,
           submission,
         });
         const recovered = isRecovered(c.record);
         const { detail, canResume } = viewState;
-        const step = recovered && (viewState.step === "ready-to-deposit" || viewState.step === "awaiting-bitcoin")
+        const step = recovered && ["ready-to-deposit", "awaiting-bitcoin", "deposit-closed"].includes(viewState.step)
           ? "recovery-unfunded"
           : viewState.step;
         const savedDestination = !job && intent !== undefined ? (JSON.parse(intent) as Manifest).destination : undefined;
@@ -1275,7 +1354,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           ...(job ? { destination: job.manifest.destination } : savedDestination ? { destination: savedDestination } : {}),
           ...(detail ? { detail } : {}),
           ...(canResume !== undefined ? { canResume } : {}),
-          ...(step === "ready-to-approve" && fromElsewhere ? { fromElsewhere: true } : {}),
+          ...(step === "ready-to-approve" && fromElsewhere ? { fromElsewhere: sha256Hex(canonicalIntent(job!.manifest as Manifest)) } : {}),
           ...(leftoverSats !== undefined ? { leftoverSats } : {}),
           ...(refundableSats !== undefined ? { refundableSats } : {}),
           ...(step === "deposit-retry" || (step === "depositing" && (waiting || c.canResendDeposit)) ? { canRetryDeposit: true } : {}),
@@ -1379,7 +1458,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         const vault = (await serviceVault(c)) ?? (await register(c));
         const refused = (reason?: string) => {
           rejected.set(vault.id, reason ?? "");
-          return new Plain(`The deposit wasn't accepted${reason ? `: ${reason}` : "."} Nothing left the deposit address. Try again.`);
+          return new Plain(`The deposit wasn't accepted${reason ? `: ${reason}` : "."} Nothing left the deposit address. This vault can't take another deposit.`);
         };
         if (await pending.get(vault.id)) {
           await resendDeposit(c, vault.id);
@@ -1438,14 +1517,14 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         }
         const { c, vault, funding } = await withdrawalTarget();
         const rates = await withClient(c, (q) => q.rates());
-        const saved = await journal.get(intentKey(vault.scriptHash));
+        const { text: saved } = await currentIntent(journal, vault.scriptHash);
         const manifest = saved === undefined ? undefined : JSON.parse(saved) as Manifest;
         if (manifest && manifest.destination !== to)
-          throw new Plain(`This vault is already set to withdraw to ${manifest.destination}. Review that withdrawal instead.`);
+          throw new Plain(`This vault is already set to withdraw to ${manifest.destination}. Review that withdrawal, or cancel it to choose another address.`);
         const outputScript = hex.encode(script);
         const value = BigInt(funding.value);
         const rate = manifest ? intentRate(manifest) : withdrawalQuoteRate(minerRate(rates), value, script.length);
-        if (rate < minerFloor(rates)) throw new Plain(FEES_TOO_HIGH);
+        if (rate < minerFloor(rates)) throw new Plain(manifest ? SAVED_FEE_TOO_LOW : FEES_TOO_HIGH);
         const feeSats = manifest ? BigInt(manifest.fee) : (BigInt(withdrawalVsizeFor(script.length)) * rate + 999n) / 1000n;
         const payoutSats = value - feeSats;
         const minimumPayout = manifest ? 1n : DUST;
@@ -1467,18 +1546,39 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         const { c, vault, funding } = await withdrawalTarget();
         if (vault.id !== review.vaultId || vault.scriptHash !== review.scriptHash || !samePoint(funding, review.funding))
           throw new Plain("The vault changed. Get a new withdrawal quote.");
-        const saved = await journal.get(intentKey(vault.scriptHash));
+        const { text: saved } = await currentIntent(journal, vault.scriptHash);
         if (saved !== review.saved) throw new Plain("The withdrawal changed. Review it again before starting.");
         if (review.rate < minerFloor(await withClient(c, (q) => q.rates())))
           throw new Plain("The minimum network fee rose. Get a new withdrawal quote.");
+        // Which output is the user's deposit, for a vault this browser's journal has none for. The Ledger
+        // records it with every sweep. A recovered vault may have no record: then it is the one QSB
+        // reports, which withdrawalTarget has just checked on Bitcoin.
+        const deposit = recordFunding(c.record) ?? (isRecovered(c.record) ? funding : undefined);
         starting = review;
         try {
           await withClient(c, (q) => q.withdrawals.create(saved === undefined
-            ? { vaultId: vault.id, destination: quote.destination, feeRate: feeRateText(review.rate), costAccepted: true }
+            ? {
+                vaultId: vault.id,
+                destination: quote.destination,
+                feeRate: feeRateText(review.rate),
+                ...(deposit ? { funding: { txid: deposit.txid, vout: deposit.vout } } : {}),
+                costAccepted: true,
+              }
             : { vaultId: vault.id, costAccepted: true }));
         } finally {
           starting = undefined;
         }
+      }),
+
+    cancelWithdrawal: (s) =>
+      serial(s, "The withdrawal wasn't cancelled. Try again in a moment.", async () => {
+        reviewed = undefined;
+        const c = await needCurrent();
+        const vault = await serviceVault(c);
+        if (!vault) throw new Plain("There's no withdrawal to cancel.");
+        // QSB decides in one step whether it has this withdrawal. The SDK drops the saved one only
+        // once QSB has confirmed that it doesn't and never will.
+        await withClient(c, (q) => q.withdrawals.cancel(vault.id));
       }),
 
     resumeWithdrawal: (s) =>
@@ -1491,7 +1591,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
         await withClient(c, (q) => q.withdrawals.resume(job.id));
       }),
 
-    finishWithdrawal: (s) =>
+    finishWithdrawal: (s, fromElsewhere) =>
       serial(s, "The withdrawal wasn't sent. Try again in a moment.", async () => {
         const c = await needCurrent();
         const vault = await serviceVault(c);
@@ -1505,7 +1605,7 @@ export function ledgerBackend(device: Device, options: LedgerBackendOptions = {}
           await checkRecoveryFunding(c, vault);
           // The Ledger signs once, with no fee bump: don't ask it unless the fee can be sent now.
           if (intentRate(job.manifest) < minerFloor(await c.client.rates())) throw new Plain(FEES_TOO_HIGH);
-          await ensureIntent(c, vault, job);
+          await ensureIntent(c, vault, job, fromElsewhere);
           result = await withClient(c, (q) => q.withdrawals.assemble(job.id));
           // Kept so a retry after a failed send resends these bytes instead of asking the Ledger again.
           signed.set(job.id, result);

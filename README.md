@@ -14,7 +14,7 @@ removed with `ledgerctl delete PQB`.
 ## Run
 
 The QSB SDK isn't on npm. `package.json` pins its
-[0.1.0-rc.2 release](https://github.com/starknet-innovation/qsb-app/releases/tag/sdk-v0.1.0-rc.2) and
+[0.1.0-rc.3 release](https://github.com/starknet-innovation/qsb-app/releases/tag/sdk-v0.1.0-rc.3) and
 `package-lock.json` pins that file's hash.
 
 ```bash

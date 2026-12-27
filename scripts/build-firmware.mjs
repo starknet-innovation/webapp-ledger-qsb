@@ -4,6 +4,9 @@
 // device binary in build/firmware/<device>.elf, unpublished, for the Speculos test. Needs Docker.
 // Usage: npm run firmware            (clones app-qsb at APP_QSB_REF)
 //        npm run firmware -- <path>  (uses an existing checkout as it is)
+// The result must be the build recorded in src/ledger/firmware.json, the only one the page installs;
+// otherwise this fails (with a checkout of your own, it warns). After bumping APP_QSB_REF, run
+// `npm run firmware -- --update` and review that file's change.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -24,7 +27,11 @@ const out = path.join(root, "public", "firmware");
 const binaries = path.join(root, "build", "firmware");
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
-let checkout = process.argv[2] && path.resolve(process.argv[2]);
+const args = process.argv.slice(2).filter((a) => a !== "--update");
+const update = process.argv.includes("--update");
+if (update && args.length) throw new Error("--update records the build of APP_QSB_REF only, not of another checkout.");
+const own = args.length > 0;
+let checkout = own && path.resolve(args[0]);
 if (!checkout) {
   checkout = path.join(mkdtempSync(path.join(tmpdir(), "app-qsb-")), "app-qsb");
   execFileSync("git", ["clone", "--quiet", "https://github.com/starknet-innovation/app-qsb.git", checkout], { stdio: "inherit" });
@@ -74,4 +81,13 @@ for (const [device, label] of Object.entries(DEVICES)) {
   };
 }
 writeFileSync(path.join(out, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+const recorded = path.join(root, "src", "ledger", "firmware.json");
+const { app, version: built, devices } = manifest;
+const pin = JSON.stringify({ app, version: built, commit, builder: BUILDER, devices }, null, 2) + "\n";
+if (update) writeFileSync(recorded, pin);
+else if (readFileSync(recorded, "utf8") !== pin) {
+  const why = `This build isn't the one in src/ledger/firmware.json, so the page would refuse to install it. Built:\n${pin}`;
+  if (!own) throw new Error(why);
+  console.warn(why);
+}
 console.log(`Wrote ${path.relative(root, out)}/ for ${Object.keys(manifest.devices).length} devices from app-qsb ${commit.slice(0, 7)}.`);

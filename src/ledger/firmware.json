@@ -1,0 +1,40 @@
+{
+  "app": "QSB",
+  "version": "0.3.0",
+  "commit": "1d1fa425a2e0672eb97c5f38e247fafd9eed8162",
+  "builder": "ghcr.io/ledgerhq/ledger-app-builder/ledger-app-dev-tools@sha256:96fff93c04aa73e97588e1616d4162bed7c12b643b429e4c34ec90494a81695b",
+  "devices": {
+    "0x33100004": {
+      "device": "nanosplus",
+      "label": "Nano S Plus",
+      "file": "nanosplus.apdu",
+      "apiLevel": 27,
+      "sha256": "9d51a1d69fa417d5793482cbb6499cc967b719f37ef1c98d1e766f3f552c4ed9",
+      "appHash": "aa85c99f340c40a5330376092fe8d7249886523c824bafaf061d0c614698d91c"
+    },
+    "0x33200004": {
+      "device": "stax",
+      "label": "Stax",
+      "file": "stax.apdu",
+      "apiLevel": 27,
+      "sha256": "fb6fbcce5f66c2a1242bd6b14cbfb4924c1202e63dd51868f1adba613b20c395",
+      "appHash": "1837acc1e6085427da052564ad0393fe34548785b366e8165601d967dfabe08f"
+    },
+    "0x33300004": {
+      "device": "flex",
+      "label": "Flex",
+      "file": "flex.apdu",
+      "apiLevel": 27,
+      "sha256": "2c571204fc18dceda45719b4b27d05c2d924aa701a32b297ce86b8923e43738f",
+      "appHash": "573470a292758a556a38c87705f09650b814ecf96a24ea8e7c18474d2903cc12"
+    },
+    "0x33400004": {
+      "device": "apex_p",
+      "label": "Apex P",
+      "file": "apex_p.apdu",
+      "apiLevel": 27,
+      "sha256": "53bf054747f638ebcde72101cc5afa8c8feca7f9f56944fdb7c9aa888047c296",
+      "appHash": "bb6a804229b4a1d2ecb099564752a488daac65103243995cbe8575e31575989d"
+    }
+  }
+}

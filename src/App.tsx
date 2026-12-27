@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { config } from "./env";
 import { connectLedger, ledgerSupported, type Device } from "./ledger/device";
 import type { AppStatus } from "./ledger/session";
-import { btc, RECOVERY_ATTESTATION, type Backend, type Snapshot, type VaultView, type WithdrawalQuote } from "./qsb/backend";
+import { btc, RECOVERY_ATTESTATION, type Backend, type RefundQuote, type Snapshot, type VaultView, type WithdrawalQuote } from "./qsb/backend";
 import { demoBackend, demoDevice } from "./qsb/demo";
 
 // The real backend, loaded only when the vault flow is on, so the demo bundle doesn't carry it.
@@ -149,9 +149,15 @@ export function App() {
             {config.install === "sideload" && (
               <p className="note">
                 Your Ledger will say this app isn't verified by Ledger and ask you to allow it. That's expected: it is
-                research software that Ledger hasn't reviewed.
+                research software that Ledger hasn't reviewed. It will also show an identifier. Compare it with the one
+                shown here during the installation, and decline if they differ.
               </p>
             )}
+            <p className="note">
+              Keep the app on your Ledger for as long as you have a vault. Removing or reinstalling it erases its vault
+              records, including which withdrawal it already approved. If this Ledger held a vault before, or another
+              Ledger with the same recovery phrase does, use that vault from one Ledger only.
+            </p>
             {progress === undefined ? (
               <button className="primary" onClick={install} disabled={action.busy}>
                 {action.busy ? "Opening the app…" : "Install QSB app"}
@@ -397,9 +403,10 @@ function VaultStepScreen(props: VaultScreenProps) {
         sats={refundable}
         busy={busy}
         onCancel={() => setRefunding(false)}
-        onSubmit={(destination) =>
+        onQuote={(destination, onReady) => act(async (say) => onReady(await backend.quoteRefund(destination, say)))}
+        onSubmit={(quote) =>
           act(async (say) => {
-            await backend.refund(destination, say);
+            await backend.refund(quote, say);
             setRefunding(false);
           })
         }
@@ -439,7 +446,15 @@ function VaultStepScreen(props: VaultScreenProps) {
   );
 }
 
-function Refund(props: { sats: bigint; busy: boolean; onSubmit: (destination: string) => void; onCancel: () => void; children: ReactNode }) {
+function Refund(props: {
+  sats: bigint;
+  busy: boolean;
+  onQuote: (destination: string, onReady: (quote: RefundQuote) => void) => void;
+  onSubmit: (quote: RefundQuote) => void;
+  onCancel: () => void;
+  children: ReactNode;
+}) {
+  const [quote, setQuote] = useState<RefundQuote>();
   const [destination, setDestination] = useState("");
   const [problem, setProblem] = useState("");
   const submit = (event: FormEvent) => {
@@ -447,13 +462,31 @@ function Refund(props: { sats: bigint; busy: boolean; onSubmit: (destination: st
     const address = bitcoinAddress(destination.trim());
     if (!address) return setProblem("That doesn't look like a Bitcoin address. It should start with bc1, 1 or 3.");
     setProblem("");
-    props.onSubmit(address);
+    props.onQuote(address, setQuote);
   };
+  if (quote)
+    return (
+      <>
+        <h1>Review before sending it back</h1>
+        <p>Destination</p>
+        <Mono>{quote.destination}</Mono>
+        <p>Network fee <strong>{btc(quote.feeSats)}</strong></p>
+        <p>You receive <strong>{btc(quote.payoutSats)}</strong></p>
+        <div className="vault-actions">
+          <button className="primary" disabled={props.busy} onClick={() => props.onSubmit(quote)}>
+            {props.busy ? "Waiting for your Ledger…" : "Send it back"}
+          </button>
+          <button className="secondary" disabled={props.busy} onClick={() => setQuote(undefined)}>Back</button>
+        </div>
+        {props.children}
+        <p className="small">Check that your Ledger shows the same address and amounts. The bitcoin won't go into your vault.</p>
+      </>
+    );
   return (
     <form onSubmit={submit} noValidate>
       <h1>Send it back</h1>
       <p>
-        {btc(props.sats)} is at your deposit address. It will be sent, minus a small network fee, to the
+        {btc(props.sats)} is at your deposit address. It will be sent, minus the network fee, to the
         address you enter.
       </p>
       <label htmlFor="refund-destination">Send to this Bitcoin address</label>
@@ -471,10 +504,10 @@ function Refund(props: { sats: bigint; busy: boolean; onSubmit: (destination: st
       />
       {problem && <p className="error">{problem}</p>}
       <button className="primary" disabled={props.busy}>
-        {props.busy ? "Waiting for your Ledger…" : "Send it back"}
+        {props.busy ? "Checking…" : "Review"}
       </button>
       {props.children}
-      <p className="small">Your Ledger will show the address and the exact amount. The bitcoin won't go into your vault.</p>
+      <p className="small">You'll see the exact fee before you approve anything.</p>
       <button type="button" className="link" disabled={props.busy} onClick={props.onCancel}>
         Cancel
       </button>
@@ -558,8 +591,9 @@ function StepScreen(props: VaultScreenProps) {
           <h1>Your bitcoin has arrived</h1>
           <p className="amount">{btc(vault.waitingSats)}</p>
           <p>It's waiting at your deposit address. Move it into your vault to protect it.</p>
+          <Fees feeSats={vault.feeSats} payoutSats={vault.payoutSats} payout="Your vault will hold" />
           <div className="vault-actions">
-            <button className="primary" disabled={busy} onClick={() => act((say) => backend.deposit(say))}>
+            <button className="primary" disabled={busy || vault.feeSats === undefined} onClick={() => act((say) => backend.deposit(vault.feeSats!, say))}>
               Move it into your vault
             </button>
             <button className="secondary" disabled={busy} onClick={() => createVault(true)}>
@@ -697,6 +731,7 @@ function StepScreen(props: VaultScreenProps) {
       );
 
     case "ready-to-approve":
+      if (vault.savedWithdrawal) return <ChooseWithdrawal key={vault.fromElsewhere} {...props} saved={vault.savedWithdrawal} />;
       return (
         <>
           <h1>Your withdrawal is ready</h1>
@@ -705,11 +740,13 @@ function StepScreen(props: VaultScreenProps) {
           )}
           <p>Approve it on your Ledger to send your bitcoin to:</p>
           {vault.destination && <Mono>{vault.destination}</Mono>}
+          <Fees feeSats={vault.feeSats} payoutSats={vault.payoutSats} payout="You receive" />
           <button className="primary" disabled={busy} onClick={() => act((say) => backend.finishWithdrawal(say, vault.fromElsewhere))}>
             {busy ? "Waiting for your Ledger…" : "Approve on Ledger"}
           </button>
           {feedback}
-          <p className="small">Check that the address on your Ledger matches this one.</p>
+          <SaveSigned vault={vault} />
+          <p className="small">Check that the address and amounts on your Ledger match these.</p>
         </>
       );
 
@@ -726,6 +763,7 @@ function StepScreen(props: VaultScreenProps) {
           )}
           {vault.txid && <TxLink txid={vault.txid} />}
           {feedback}
+          <SaveSigned vault={vault} />
           <p className="small">This page updates by itself.</p>
         </>
       );
@@ -746,6 +784,7 @@ function StepScreen(props: VaultScreenProps) {
           )}
           {vault.txid && <TxLink txid={vault.txid} />}
           {feedback}
+          <SaveSigned vault={vault} />
           {reference}
         </>
       );
@@ -781,6 +820,56 @@ function StepScreen(props: VaultScreenProps) {
         </>
       );
   }
+}
+
+/** QSB's finished withdrawal isn't the one this browser saved: the user picks it explicitly, or stops. */
+function ChooseWithdrawal({ vault, backend, busy, act, feedback, saved }: VaultScreenProps & { saved: NonNullable<VaultView["savedWithdrawal"]> }) {
+  const [chosen, setChosen] = useState(false);
+  return (
+    <>
+      <h1>This isn't the withdrawal you saved here</h1>
+      <p>This browser saved a withdrawal of {btc(saved.payoutSats)} to:</p>
+      <Mono>{saved.destination}</Mono>
+      <p>QSB has a different one ready, which pays:</p>
+      {vault.destination && <Mono>{vault.destination}</Mono>}
+      <Fees feeSats={vault.feeSats} payoutSats={vault.payoutSats} payout="It receives" />
+      <p className="note">Go on only if you started this one yourself, for example in another browser, and the address is yours. If you didn't, don't approve it on your Ledger and contact QSB's operator with the reference below.</p>
+      <label className="check">
+        <input type="checkbox" checked={chosen} disabled={busy} onChange={(event) => setChosen(event.target.checked)} />
+        I started QSB's withdrawal. Drop the one saved here.
+      </label>
+      <button className="primary" disabled={busy || !chosen} onClick={() => act((say) => backend.finishWithdrawal(say, vault.fromElsewhere, saved.id))}>
+        {busy ? "Waiting for your Ledger…" : "Approve QSB's withdrawal on Ledger"}
+      </button>
+      {feedback}
+      {vault.reference && <p className="small meta">Reference: {vault.reference}</p>}
+    </>
+  );
+}
+
+function Fees({ feeSats, payoutSats, payout }: { feeSats?: bigint; payoutSats?: bigint; payout: string }) {
+  if (feeSats === undefined || payoutSats === undefined) return null;
+  return <p>Network fee <strong>{btc(feeSats)}</strong>. {payout} <strong>{btc(payoutSats)}</strong>.</p>;
+}
+
+/** The signed withdrawal as a file: once approved, it is the same transaction whoever sends it. */
+function SaveSigned({ vault }: { vault: VaultView }) {
+  const { signedTxHex: hex } = vault;
+  if (!hex) return null;
+  const save = () => {
+    const url = URL.createObjectURL(new Blob([hex], { type: "text/plain" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `qsb-vault-${vault.v}-signed-withdrawal.txt`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  return (
+    <div className="aside">
+      <button className="secondary" onClick={save}>Save the signed withdrawal</button>
+      <p className="small">Keep the file private until the withdrawal confirms. It can only pay the address you approved.</p>
+    </div>
+  );
 }
 
 /** A Bitcoin mainnet address, roughly: bech32 (bc1…) or legacy (1… / 3…). Bech32 may be all caps. */

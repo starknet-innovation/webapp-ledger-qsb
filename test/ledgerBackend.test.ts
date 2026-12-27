@@ -5,13 +5,14 @@ import { test } from "node:test";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base64 } from "@scure/base";
+import type { Backend } from "../src/qsb/backend.ts";
 import { Address, NETWORK, OutScript, Transaction, p2wpkh } from "@scure/btc-signer";
 
 process.env.QSB_NETWORK ??= "mainnet";
 const { feeRateText, localJournal, localPendingDeposits, minerFloor, minerRate, refundRate, qsbFetch, sweepQuote, sweepSigner, sweepVsize, vaultStep } = await import(
   "../src/qsb/ledgerBackend.ts"
 );
-const { shellLock } = await import("../src/qsb/deviceVault.ts");
+const { shellLock, stateHash } = await import("../src/qsb/deviceVault.ts");
 const { Plain, PqbStatusError } = await import("../src/ledger/session.ts");
 
 const SCRIPT_LEN = shellLock().script.length;
@@ -208,12 +209,14 @@ test("the journal refuses to claim when the browser can't store", async () => {
 test("pending deposits round-trip and survive a storage failure in memory", async () => {
   const { map, storage } = memoryStorage();
   const pending = localPendingDeposits(storage);
-  const deposit = { txid: "aa".repeat(32), amount: "1000", rawTxHex: "0200" };
+  const deposit = JSON.parse(pendingDepositSpending([{ txid: "aa".repeat(32), vout: 0 }]));
   await pending.set("vault", deposit);
   assert.deepEqual(JSON.parse(map.get("qsb-pending:vault")!), deposit);
   assert.deepEqual(await pending.get("vault"), deposit);
   await pending.delete("vault");
   assert.equal(await pending.get("vault"), undefined);
+  map.set("qsb-pending:vault", JSON.stringify({ ...deposit, txid: "bb".repeat(32) }));
+  assert.equal(await pending.get("vault"), undefined, "a record that isn't its own transaction is ignored");
 
   const memoryOnly = localPendingDeposits(() => {
     throw new Error("SecurityError");
@@ -352,7 +355,7 @@ test("a withdrawal is quoted above MARA's floor: max(2 × floor, floor + 2 sat/v
 // ---- Flows: the backend with a fake Ledger and a fake SDK client. ----
 
 type QsbErrorCode = import("@starknet-innovation/qsb-sdk").QsbErrorCode;
-const { ledgerBackend, canonicalIntent, currentIntent, depositKey, intentKey, reclaimProblem, withdrawalVsizeFor } = await import("../src/qsb/ledgerBackend.ts");
+const { ledgerBackend, canonicalIntent, currentIntent, depositKey, descriptorKey, intentKey, reclaimProblem, withdrawalVsizeFor } = await import("../src/qsb/ledgerBackend.ts");
 const { hex } = await import("@scure/base");
 const { QsbClient, QsbError } = await import("@starknet-innovation/qsb-sdk");
 
@@ -405,6 +408,8 @@ function schemaOrderedJson(m: ReturnType<typeof manifestFor>) {
 }
 const hashOf = (text: string) => hex.encode(sha256(new TextEncoder().encode(text)));
 
+const PUBLIC_STATE = "{}";
+
 function flow(setup: {
   record?: { state?: "allocated" | "exposed" | "unknown"; funding?: { txid: Uint8Array; vout: number; value: bigint } | null };
   vault?: Record<string, unknown> | null;
@@ -432,6 +437,8 @@ function flow(setup: {
   cancelFails?: QsbErrorCode;
 }) {
   const { map, storage } = memoryStorage();
+  // The Ledger's own copy of the vault's public state was checked before, in this browser.
+  map.set(`qsb-journal:${descriptorKey(hex.encode(SCRIPT_HASH))}`, stateHash(PUBLIC_STATE)!);
   const log: string[] = [];
   const hints: string[] = [];
   let signIns = 0;
@@ -534,7 +541,7 @@ function flow(setup: {
   const vault =
     setup.vault === null
       ? null
-      : { id: VAULT_ID, config: "PQB", scriptHash: hex.encode(SCRIPT_HASH), scriptHex: "51".repeat(SCRIPT_LEN), status: "confirmed", funding: FUNDING, ...setup.vault };
+      : { id: VAULT_ID, config: "PQB", scriptHash: hex.encode(SCRIPT_HASH), scriptHex: "51".repeat(SCRIPT_LEN), publicStateJson: PUBLIC_STATE, status: "confirmed", funding: FUNDING, ...setup.vault };
   const job = setup.job === null || setup.job === undefined ? undefined : { id: JOB_ID, vaultId: VAULT_ID, createdAt: "2026-11-01T00:00:00Z", ...setup.job };
   const backend = ledgerBackend(device as never, {
     api: "https://qsb.test",
@@ -613,7 +620,7 @@ function flow(setup: {
             // The real SDK checks the journal holds the exact intent before asking the Ledger.
             const { text: saved } = await currentIntent(o.authorizations!, hex.encode(SCRIPT_HASH));
             assert.equal(saved, job && canonicalIntent(job.manifest as never));
-            return { jobId: JOB_ID, txid: "f".repeat(64) };
+            return { jobId: JOB_ID, txid: "f".repeat(64), rawTxHex: "f00d" };
           },
           async submit(_signed: unknown, input: { approve: (r: { txid: string }) => string }) {
             log.push("submit");
@@ -633,6 +640,8 @@ function flow(setup: {
   };
 }
 const quiet = () => {};
+/** Reviews a refund's fee, then approves exactly that. */
+const sendBack = async (backend: Backend, destination: string) => backend.refund(await backend.quoteRefund(destination, quiet), quiet);
 const withdrawHint = "Check the withdrawal on your Ledger, then approve.";
 
 for (const outcome of ["ok", "response-lost"] as const) {
@@ -817,7 +826,14 @@ test("a saved withdrawal QSB never got gives way to the one QSB has", async () =
   const view = (await f.backend.snapshot(quiet)).vault!;
   assert.equal(view.step, "ready-to-approve");
   assert.equal(view.fromElsewhere, hashOf(schemaOrderedJson(m)), "the user is asked to check the address");
-  await f.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)));
+  const saved = JSON.parse(old);
+  assert.deepEqual(view.savedWithdrawal, { id: hashOf(old), destination: saved.destination, payoutSats: BigInt(saved.outputValue) });
+  // Checking the other one isn't choosing it: the saved one is given up only by name.
+  for (const replaces of [undefined, hashOf(schemaOrderedJson(m))]) {
+    await assert.rejects(f.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)), replaces), /isn't the one saved in this browser/);
+    assert.deepEqual(f.log, []);
+  }
+  await f.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)), hashOf(old));
   assert.deepEqual(f.log, [`cancel ${VAULT_ID}`, "assemble", "submit"]);
   assert.equal(f.map.get(`${f.journalKey}:cancelled`), hashOf(old));
   assert.equal(f.map.get(`${f.journalKey}:1`), schemaOrderedJson(m));
@@ -825,7 +841,7 @@ test("a saved withdrawal QSB never got gives way to the one QSB has", async () =
   // Nothing is taken over, or asked of the Ledger, unless QSB confirms the cancellation and its job checks out.
   const unconfirmed = flow({ job: { ...job }, cancelFails: "withdrawal_cancel_unconfirmed" });
   unconfirmed.map.set(unconfirmed.journalKey, old);
-  await assert.rejects(unconfirmed.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m))), /Try approving again/);
+  await assert.rejects(unconfirmed.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)), hashOf(old)), /Try approving again/);
   assert.deepEqual(unconfirmed.log, [`cancel ${VAULT_ID}`]);
   const forged = flow({ job: { ...job, manifestHash: "00".repeat(32) } });
   forged.map.set(forged.journalKey, old);
@@ -930,7 +946,7 @@ test("a restored Ledger can recover a registered vault and continue its exact jo
   const view = (await f.backend.snapshot(quiet)).vault!;
   assert.equal(view.recovered, true);
   assert.equal(view.step, "ready-to-approve");
-  await assert.rejects(f.backend.deposit(quiet), /can't take new deposits/);
+  await assert.rejects(f.backend.deposit(10_000n, quiet), /can't take new deposits/);
   await f.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m)));
   assert.deepEqual(f.log, ["funding-tx", "outspend", "assemble", "submit"]);
   assert.equal(f.map.get(f.journalKey), schemaOrderedJson(m));
@@ -1156,14 +1172,14 @@ test("nothing is refundable while a deposit is pending; a pending deposit's inpu
   assert.equal(view.step, "deposit-retry");
   assert.equal(view.refundableSats, undefined);
   depositing.map.set(`qsb-pending:${VAULT_ID}`, pendingDepositSpending([utxos[0]]));
-  await assert.rejects(depositing.backend.refund(DESTINATION, quiet), /deposit is on its way/);
+  await assert.rejects(sendBack(depositing.backend, DESTINATION), /deposit is on its way/);
   assert.equal(depositing.refundCalls.length, 0);
 
   // A funded vault whose browser still holds the old deposit: its input stays out of a refund.
   const funded = flow({ job: null, utxos, previous });
   funded.map.set(`qsb-pending:${VAULT_ID}`, pendingDepositSpending([utxos[0]]));
   assert.equal((await funded.backend.snapshot(quiet)).vault!.refundableSats, 50_000n);
-  await funded.backend.refund(DESTINATION, quiet);
+  await sendBack(funded.backend, DESTINATION);
   assert.deepEqual(Transaction.fromRaw(funded.refundCalls[0].unsigned, opts).getInput(0).txid, hex.decode(utxos[1].txid));
 
   // Before funding, with no deposit pending, everything there can go back.
@@ -1173,13 +1189,13 @@ test("nothing is refundable while a deposit is pending; a pending deposit's inpu
   // Dust after the fee: not offered.
   const dust = flow({ job: null, ...depositOutputs([700n]) });
   assert.equal((await dust.backend.snapshot(quiet)).vault!.refundableSats, undefined);
-  await assert.rejects(dust.backend.refund(DESTINATION, quiet), /too little/);
+  await assert.rejects(sendBack(dust.backend, DESTINATION), /too little/);
 });
 
 test("a refund to the deposit address or a bad address never reaches the Ledger", async () => {
   const f = flow({ job: null, ...depositOutputs([100_000n]) });
-  await assert.rejects(f.backend.refund(deposit.address, quiet), /own address/);
-  await assert.rejects(f.backend.refund("bc1qnope", quiet), /isn't a Bitcoin address/);
+  await assert.rejects(sendBack(f.backend, deposit.address), /own address/);
+  await assert.rejects(sendBack(f.backend, "bc1qnope"), /isn't a Bitcoin address/);
   assert.equal(f.refundCalls.length, 0);
   assert.equal(f.broadcasts.length, 0);
 });
@@ -1187,7 +1203,7 @@ test("a refund to the deposit address or a bad address never reaches the Ledger"
 test("a refund is signed on the Ledger, verified, broadcast, and shown until it confirms", async () => {
   const { utxos, previous } = depositOutputs([30_000n, 80_000n]);
   const f = flow({ job: null, utxos, previous, rates: { slipstream_rate: 7, submit_fee_rate: 1, market_rate: 3.5 } });
-  const { txid } = await f.backend.refund(P2TR_DESTINATION, quiet);
+  const { txid } = await sendBack(f.backend, P2TR_DESTINATION);
   assert.ok(f.hints.includes("Check the address and amount on your Ledger, then approve."));
   assert.equal(f.refundCalls.length, 1);
   assert.equal(f.broadcasts.length, 1);
@@ -1219,7 +1235,7 @@ test("a refund is signed on the Ledger, verified, broadcast, and shown until it 
   assert.equal(view.refundTxid, txid);
   assert.equal(view.refundableSats, undefined);
   assert.equal(view.leftoverSats, undefined);
-  await assert.rejects(f.backend.refund(P2TR_DESTINATION, quiet), /already sent back/);
+  await assert.rejects(sendBack(f.backend, P2TR_DESTINATION), /already sent back/);
 
   // Confirmed: its inputs left the deposit address, and it's forgotten.
   utxos.length = 0;
@@ -1237,11 +1253,11 @@ test("a failed broadcast is retried with the same bytes, without asking the Ledg
     previous,
     broadcast: (raw) => (fail ? new Response("Service Unavailable", { status: 503 }) : new Response(Transaction.fromRaw(hex.decode(raw), opts).id)),
   });
-  await assert.rejects(f.backend.refund(DESTINATION, quiet), (e: Error) => e instanceof Plain && /same transaction is resent/.test(e.message) && !!e.cause);
+  await assert.rejects(sendBack(f.backend, DESTINATION), (e: Error) => e instanceof Plain && /same transaction is resent/.test(e.message) && !!e.cause);
   assert.equal((await f.backend.snapshot(quiet)).vault!.refundTxid, undefined, "not shown as sent");
-  await assert.rejects(f.backend.refund(P2TR_DESTINATION, quiet), /already approved sending it back to/);
+  await assert.rejects(sendBack(f.backend, P2TR_DESTINATION), /already approved sending it back to/);
   fail = false;
-  const { txid } = await f.backend.refund(DESTINATION, quiet);
+  const { txid } = await sendBack(f.backend, DESTINATION);
   assert.equal(f.refundCalls.length, 1, "one Ledger approval");
   assert.equal(f.broadcasts.length, 2);
   assert.equal(f.broadcasts[1], f.broadcasts[0], "identical bytes");
@@ -1250,7 +1266,7 @@ test("a failed broadcast is retried with the same bytes, without asking the Ledg
 
 test("a broadcast that answers another txid is refused", async () => {
   const f = flow({ job: null, ...depositOutputs([100_000n]), broadcast: () => new Response("ab".repeat(32)) });
-  await assert.rejects(f.backend.refund(DESTINATION, quiet), /different transaction/);
+  await assert.rejects(sendBack(f.backend, DESTINATION), /different transaction/);
   assert.equal((await f.backend.snapshot(quiet)).vault!.refundTxid, undefined);
 });
 
@@ -1301,4 +1317,93 @@ test("an error this page doesn't recognise is shown with its cause", async () =>
   assert.equal(show(new Plain("Already plain.")), "Already plain.");
   const cause = new Error("why");
   assert.equal(plain(cause, "It didn't work.").cause, cause);
+});
+
+test("a withdrawal pays only an address with an owner, and QSB's must pay the address it shows", async () => {
+  const f = flow({ job: null });
+  await assert.rejects(f.backend.quoteWithdrawal("bc1pfeessrawgf", quiet), /isn't a Bitcoin address this page can withdraw to/);
+  const m = manifestFor(10_000n, { destination: P2TR_DESTINATION });
+  const other = flow({ job: { status: "awaiting_authorization", manifest: m, manifestHash: hashOf(schemaOrderedJson(m)) } });
+  assert.match((await other.backend.snapshot(quiet)).vault!.detail!, /isn't the one it pays/);
+  await assert.rejects(other.backend.finishWithdrawal(quiet, hashOf(schemaOrderedJson(m))), /isn't the one it pays/);
+  assert.deepEqual(other.log, []);
+});
+
+test("a saved withdrawal's damaged record stops the vault's withdrawal, not the page", async () => {
+  const f = flow({ job: null });
+  f.map.set(f.journalKey, "{}");
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.equal(view.step, "failed");
+  assert.match(view.detail!, /record of your withdrawal is damaged/);
+  await assert.rejects(f.backend.quoteWithdrawal(DESTINATION, quiet), /damaged/);
+});
+
+test("the finished withdrawal shows its exact fee, and its signed copy can be saved", async () => {
+  const m = manifestFor(10_000n);
+  const f = flow({ job: { status: "awaiting_authorization", manifest: m, manifestHash: hashOf(schemaOrderedJson(m)) } });
+  f.map.set(f.journalKey, schemaOrderedJson(m));
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  assert.deepEqual([view.feeSats, view.payoutSats, view.signedTxHex], [BigInt(m.fee), BigInt(m.outputValue), undefined]);
+  await f.backend.finishWithdrawal(quiet);
+  assert.equal((await f.backend.snapshot(quiet)).vault!.signedTxHex, "f00d");
+});
+
+test("a rate above 1,000 sat/vB is never signed", async () => {
+  const rates = { slipstream_rate: 1_001, submit_fee_rate: 1, market_rate: 1_001 };
+  const f = flow({ job: null, rates, ...depositOutputs([100_000_000n]) });
+  await assert.rejects(f.backend.quoteRefund(DESTINATION, quiet), /far above normal/);
+  await assert.rejects(f.backend.quoteWithdrawal(DESTINATION, quiet), /far above normal|too little|fees are higher/);
+  assert.equal(f.refundCalls.length, 0);
+  const m = manifestFor(200_000n, {});
+  const far = { ...m, fee: (BigInt(withdrawalVsizeFor(22)) * 1_001n).toString() };
+  const vault = { id: VAULT_ID, funding: FUNDING };
+  assert.match(reclaimProblem({ state: "allocated", funding: null }, vault, { id: JOB_ID, manifest: far, manifestHash: hashOf(schemaOrderedJson(far)) })!, /far above normal/);
+});
+
+test("a deposit whose fee rose after the page showed it isn't signed", async () => {
+  const rates = { slipstream_rate: 2, submit_fee_rate: 2 };
+  const f = flow({ vault: { status: "unfunded", funding: undefined }, rates, ...depositOutputs([500_000n]) });
+  const view = (await f.backend.snapshot(quiet)).vault!;
+  const quote = sweepQuote([500_000n], SCRIPT_LEN, 4_000n);
+  assert.deepEqual([view.step, view.feeSats, view.payoutSats], ["ready-to-deposit", quote.fee, quote.amount]);
+  rates.slipstream_rate = 3;
+  await assert.rejects(f.backend.deposit(view.feeSats!, quiet), /more than this page showed/);
+});
+
+test("a refund is signed exactly as reviewed, or not at all", async () => {
+  const outputs = depositOutputs([100_000n]);
+  const rates = { slipstream_rate: 5, submit_fee_rate: 5 };
+  const f = flow({ job: null, rates, ...outputs });
+  const quote = await f.backend.quoteRefund(DESTINATION, quiet);
+  assert.equal(quote.feeSats + quote.payoutSats, 100_000n);
+  await assert.rejects(f.backend.refund({ ...quote }, quiet), /Review the network fee again/);
+  rates.submit_fee_rate = 900;
+  const more = depositOutputs([100_000n, 70_000n]);
+  outputs.utxos.push(more.utxos[1]);
+  await assert.rejects(f.backend.refund(quote, quiet), /deposit address changed/);
+  outputs.utxos.pop();
+  await f.backend.refund(quote, quiet);
+  assert.equal(Transaction.fromRaw(hex.decode(f.broadcasts[0]), opts).getOutput(0).amount, quote.payoutSats);
+});
+
+test("a stored refund that the deposit key didn't sign is dropped", async () => {
+  const { utxos, previous } = depositOutputs([100_000n]);
+  const signed = flow({ job: null, utxos, previous });
+  await sendBack(signed.backend, DESTINATION);
+  const recordKey = `qsb-refund:${deposit.address}`;
+  const good = JSON.parse(signed.map.get(recordKey)!);
+  const tx = Transaction.fromRaw(hex.decode(good.hex), opts);
+  const [signature, witnessKey] = tx.getInput(0).finalScriptWitness!;
+  const bad = signature.slice();
+  bad[10] ^= 1;
+  tx.updateInput(0, { finalScriptWitness: [bad, witnessKey] }, true);
+  for (const record of [{ ...good, hex: hex.encode(tx.toBytes(true, true)) }, { ...good, amount: "1" }, { ...good, destination: P2TR_DESTINATION }, { broadcast: true }]) {
+    const f = flow({ job: null, utxos, previous });
+    f.map.set(recordKey, JSON.stringify(record));
+    const view = (await f.backend.snapshot(quiet)).vault!;
+    assert.deepEqual([view.refundTxid, view.refundableSats], [undefined, 100_000n]);
+  }
+  const kept = flow({ job: null, utxos, previous });
+  kept.map.set(recordKey, JSON.stringify(good));
+  assert.equal((await kept.backend.snapshot(quiet)).vault!.refundTxid, good.txid);
 });

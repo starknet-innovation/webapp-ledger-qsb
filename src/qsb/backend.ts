@@ -69,6 +69,14 @@ export type VaultView = {
   txid?: string;
   /** The withdrawal's destination, once one started. */
   destination?: string;
+  /**
+   * "ready-to-deposit": the deposit's exact network fee, and what the vault then holds.
+   * "ready-to-approve": the withdrawal's exact network fee, and what `destination` receives.
+   */
+  feeSats?: bigint;
+  payoutSats?: bigint;
+  /** The signed withdrawal, if this page has it: the user can save a copy. */
+  signedTxHex?: string;
   /** Why the last step failed or stopped, in plain words. */
   detail?: string;
   /** "paused": the user can continue the search (Backend.resumeWithdrawal). */
@@ -78,6 +86,11 @@ export type VaultView = {
    * address. This is its hash, for `finishWithdrawal`.
    */
   fromElsewhere?: string;
+  /**
+   * With `fromElsewhere`: another withdrawal this browser saved, which approving would give up.
+   * The user must choose explicitly; `id` is then `finishWithdrawal`'s `replaces`.
+   */
+  savedWithdrawal?: { id: string; destination: string; payoutSats: bigint };
   /**
    * Confirmed sats still at the deposit address after the deposit confirmed (arrived later, or
    * beyond what one sweep takes). Not in the vault, and this page can't move them yet.
@@ -103,6 +116,9 @@ export type WithdrawalQuote = Readonly<{
   payoutSats: bigint;
 }>;
 
+/** A refund's exact fee, and what the destination receives. */
+export type RefundQuote = WithdrawalQuote;
+
 export type Snapshot = {
   /** Vault indices on this Ledger, newest first. */
   vaultIndices: number[];
@@ -126,8 +142,11 @@ export interface Backend {
   createVault(say: Say, options?: { newVault: true }): Promise<void>;
   /** Shows the current vault's deposit address on the Ledger so the user can compare it. */
   showDepositAddress(say: Say): Promise<void>;
-  /** Sweeps everything at the deposit address into the vault (approve on the Ledger), then sends it. */
-  deposit(say: Say): Promise<void>;
+  /**
+   * Sweeps everything at the deposit address into the vault (approve on the Ledger), then sends it.
+   * Refused before the Ledger is asked if the fee is now above `maxFeeSats`, the one the user saw.
+   */
+  deposit(maxFeeSats: bigint, say: Say): Promise<void>;
   /** Resends only a previously signed deposit for the selected vault. */
   retryDeposit(say: Say): Promise<void>;
   /** Previews the exact fee and payout without creating a search or saving a new intent. */
@@ -143,15 +162,18 @@ export interface Backend {
   resumeWithdrawal(say: Say): Promise<void>;
   /**
    * Once the search is done: approve on the Ledger, then send. `fromElsewhere` is the one of the
-   * view the user approved from: a withdrawal started in another browser goes on only if it is that one.
+   * view the user approved from: a withdrawal started in another browser goes on only if it is that one. `replaces` is the
+   * `savedWithdrawal` the user chose to give up for it.
    */
-  finishWithdrawal(say: Say, fromElsewhere?: string): Promise<void>;
+  finishWithdrawal(say: Say, fromElsewhere?: string, replaces?: string): Promise<void>;
+  /** Previews the exact fee and payout of a refund to `destination`. Signs nothing. */
+  quoteRefund(destination: string, say: Say): Promise<RefundQuote>;
   /**
-   * Sends everything refundable at the deposit address (see `refundableSats`), minus the network
-   * fee, to `destination`, after the user approves it on the Ledger. The bitcoin never enters the
+   * Sends everything refundable at the deposit address (see `refundableSats`), exactly as in the
+   * quote the user reviewed, after the user approves it on the Ledger. The bitcoin never enters the
    * vault. Returns the refund's txid once it's broadcast.
    */
-  refund(destination: string, say: Say): Promise<{ txid: string }>;
+  refund(quote: RefundQuote, say: Say): Promise<{ txid: string }>;
 }
 
 export const RECOVERY_ATTESTATION = "I have never approved a withdrawal for this vault outside this QSB service";

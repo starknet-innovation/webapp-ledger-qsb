@@ -65,9 +65,11 @@ input { width: 100%; padding: 14px; font: inherit; font-size: 20px; color: var(-
 .vault-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 20px; }
 .vault-picker label { margin: 0; font-size: 15px; }
 .vault-picker select { padding: 6px 10px; font: inherit; font-size: 15px; color: var(--text); background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.check { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 16px; font-weight: 600; }
+.check input { width: 22px; height: 22px; margin: 2px 0 0; flex: none; }
 .vault-actions { display: grid; justify-items: start; gap: 10px; }
 
-.hint { display: flex; align-items: center; gap: 10px; background: var(--hint-bg); border-radius: 12px; padding: 12px 14px; margin: 16px 0 0; font-weight: 600; }
+.hint { display: flex; align-items: center; gap: 10px; background: var(--hint-bg); border-radius: 12px; padding: 12px 14px; margin: 16px 0 0; font-weight: 600; overflow-wrap: anywhere; }
 .pulse { width: 12px; height: 12px; border-radius: 50%; background: var(--accent); flex: none; animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.25; } }
 @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }

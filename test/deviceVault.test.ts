@@ -74,6 +74,39 @@ test("the descriptor is the one qsb-app builds from the seed", async () => {
   assert.equal(descriptor.publicStateJson, qsbAppPublicState(full));
 });
 
+test("the SDK takes the Ledger's descriptor, and refuses one with another menu constant", async () => {
+  process.env.QSB_NETWORK ??= "mainnet";
+  const { QsbClient } = await import("@starknet-innovation/qsb-sdk");
+  const { NETWORK, p2wpkh } = await import("@scure/btc-signer");
+  const publicKey = secp256k1.getPublicKey(seed, true);
+  const posts: string[] = [];
+  const confirmed: string[] = [];
+  const claims: string[] = [];
+  const sdk = new QsbClient({
+    baseUrl: "https://qsb.test",
+    signer: { address: p2wpkh(publicKey, NETWORK).address!, publicKey: hex(publicKey), signPsbt: async () => "" },
+    authorizations: { get: async () => undefined, claim: async (key) => void claims.push(key) },
+    custody: { confirmVault: async (v) => void confirmed.push(v.scriptHash), authorizeWithdrawal: async () => "" },
+    credentials: { get: async () => "t".repeat(43) },
+    fetch: (async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") posts.push(new URL(url).pathname);
+      return url.endsWith("/config") ? Response.json({ network: "mainnet" }) : Response.json({ vaults: [], vault: init?.body && JSON.parse(String(init.body)) });
+    }) as unknown as typeof fetch,
+  });
+  const descriptor = await descriptorFor(device, await readDeviceVault(device, 7));
+  for (const stage of [0, 1, 2]) {
+    const state = JSON.parse(descriptor.publicStateJson);
+    state.stages[stage].menu.r_inv = "2";
+    await assert.rejects(sdk.vaults.create({ name: "v", descriptor: { ...descriptor, publicStateJson: JSON.stringify(state) } }), /construction's constant/);
+  }
+  assert.deepEqual([posts, confirmed, claims], [[], [], []]);
+  // The Ledger's own passes every check: it is confirmed, recorded and sent to the service.
+  await sdk.vaults.create({ name: "v", descriptor });
+  assert.deepEqual(confirmed, [full.sha256]);
+  assert.deepEqual(claims, [`qsb-policy:mainnet:${full.sha256}`]);
+  assert.deepEqual(posts, ["/v1/vaults"]);
+});
+
 test("a script from another construction is refused", async () => {
   const other = buildLock("PQB", seed, { version: "v0" });
   const wrong = { ...device, getScript: async () => other.script, getVault: async () => ({ root: commitmentRoot(commitments), scriptHash: sha256(other.script) }) } as unknown as PqbApp;

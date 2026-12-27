@@ -734,6 +734,9 @@ test("the journal is read exactly as the SDK reads and writes it", async () => {
   for (const [n, key] of [`qsb-intent:mainnet:${scriptHash}`, `qsb-intent:mainnet:${scriptHash}:1`, `qsb-intent:mainnet:${scriptHash}:2`].entries()) {
     await journal.claim(key, `intent ${n}`);
     await same({ key, text: `intent ${n}` });
+    // The solved result the SDK keeps beside an intent, from 0.1.0-rc.4, isn't another intent.
+    await journal.claim(`${key}:solved`, `solved ${n}`);
+    await same({ key, text: `intent ${n}` });
     await journal.claim(`${key}:cancelled`, hashOf(`intent ${n}`));
   }
   await same({ key: `qsb-intent:mainnet:${scriptHash}:3` });
